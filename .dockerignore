@@ -1,0 +1,12 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+data/trading.db
+.git/
+.claude/
+pinescripts/
+backtest_*.py
+tests/
+*.md

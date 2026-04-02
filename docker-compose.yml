@@ -1,0 +1,10 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      - TZ=America/New_York
+    volumes:
+      # Persist SQLite database across container restarts
+      - ./data:/app/data
+    restart: always
