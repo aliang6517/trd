@@ -2,10 +2,10 @@
 Backtest & grid-search optimizer for the Oversold Bounce (OSB) strategy.
 
 Usage:
-    python backtest_osb.py                     # grid search, top 20 by Sharpe
-    python backtest_osb.py --days 365          # custom lookback
-    python backtest_osb.py --top 10            # show top N results
-    python backtest_osb.py --debug             # enable DEBUG logging
+    python -m backtest.osb                     # grid search, top 20 by Sharpe
+    python -m backtest.osb --days 365          # custom lookback
+    python -m backtest.osb --top 10            # show top N results
+    python -m backtest.osb --debug             # enable DEBUG logging
 
 Grid searches over:
   RSI_ENTRY, RSI_EXIT, MAX_HOLD_DAYS, RSI_PERIOD, MA_PERIOD

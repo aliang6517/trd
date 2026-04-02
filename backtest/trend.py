@@ -11,9 +11,9 @@ Implements five strategies recommended for trend-following:
 All strategies use ATR-based position sizing (1% account risk per trade).
 
 Usage:
-    python backtest_trend.py                   # 1-year backtest, default settings
-    python backtest_trend.py --days 730        # 2-year backtest
-    python backtest_trend.py --risk 0.02       # 2% risk per trade
+    python -m backtest.trend                   # 1-year backtest, default settings
+    python -m backtest.trend --days 730        # 2-year backtest
+    python -m backtest.trend --risk 0.02       # 2% risk per trade
 """
 import argparse
 import math

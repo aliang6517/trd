@@ -2,9 +2,9 @@
 Backtest runner — replays 1-minute bars through all strategies.
 
 Usage:
-    python backtest.py                                    # SPY, last 60 days
-    python backtest.py --days 365 --pos 1.0              # 1 year, 100% position
-    python backtest.py --days 365 --symbols SPY,TSLA     # multi-symbol
+    python -m backtest.main                                # SPY, last 60 days
+    python -m backtest.main --days 365 --pos 1.0          # 1 year, 100% position
+    python -m backtest.main --days 365 --symbols SPY,TSLA # multi-symbol
 
 Assumptions:
   - Fill at bar close (slightly optimistic vs real execution)
