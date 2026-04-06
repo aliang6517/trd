@@ -1,9 +1,6 @@
 # TRD — Multi-Strategy SPY Trading Bot
 
-A Python trading bot with a service-oriented architecture. Eight strategies
-span intraday mean-reversion, intraday momentum, and multi-day swing trading
-— all on SPY. A dynamic sentiment service detects market regime at open and
-adjusts position sizing and strategy behavior automatically.
+Local python trading with multiple algorithmic strategies. Backtested to ~29% return for the last 365 days. Model parameters were not fitted to maximize backtested returns. Params can be freely adjusted in the environment file. Strategies here are ones that I found to be feasible for 1-minute bars. Tiktok quants have told me MACD is a useless lagging indicator so we use it only for trend analysis.
 
 ## Quick Start
 
