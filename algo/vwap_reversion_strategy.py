@@ -132,6 +132,11 @@ class VWAPReversionStrategy:
             self._prev_sigma = sigma
             return None
 
+        # Reject if already past the stop level (entry sigma must be inside stop sigma)
+        if abs(sigma) >= config.VWAP_STOP_SIGMA:
+            self._prev_sigma = sigma
+            return None
+
         # Time-of-day filter: only trade 10:00-11:30 and 13:00-15:00
         hour, minute = et_time.hour, et_time.minute
         in_morning_window = (10, 0) <= (hour, minute) <= (11, 30)
@@ -148,9 +153,9 @@ class VWAPReversionStrategy:
         # Thresholds — adjust based on market regime
         regime = state.regime
         if regime == "bearish" or regime == "crisis":
-            # Bearish: flip bias — easier to short, harder to long
-            long_threshold = config.VWAP_SIGMA_SHORT   # 2.0 (demand more oversold)
-            short_threshold = config.VWAP_SIGMA         # 1.5 (fade rallies sooner)
+            # Trending/risk-off day — mean reversion is systematically wrong, skip entirely
+            self._prev_sigma = sigma
+            return None
         elif regime == "bullish":
             # Bullish: default long bias
             long_threshold = config.VWAP_SIGMA           # 1.5

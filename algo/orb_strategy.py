@@ -82,9 +82,9 @@ class ORBStrategy:
 
         et_time = bar.timestamp.astimezone(ET)
 
-        # After exit cutoff, never enter new trades
-        if et_time.hour > config.ORB_EXIT_HOUR or (
-            et_time.hour == config.ORB_EXIT_HOUR and et_time.minute >= config.ORB_EXIT_MINUTE
+        # After entry cutoff, never enter new trades
+        if et_time.hour > config.ORB_ENTRY_CUTOFF_HOUR or (
+            et_time.hour == config.ORB_ENTRY_CUTOFF_HOUR and et_time.minute >= config.ORB_ENTRY_CUTOFF_MINUTE
         ):
             return None
 

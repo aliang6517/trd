@@ -56,6 +56,8 @@ class Config:
     ORB_BREAKOUT_BUFFER_PCT: float = _float("ORB_BREAKOUT_BUFFER_PCT", 0.0005)  # 0.05% clearance past range edge
     ORB_VOLUME_MULT: float = _float("ORB_VOLUME_MULT", 1.5)                  # breakout bar must be ≥ this × avg range vol
     ORB_TARGET_MULT: float = _float("ORB_TARGET_MULT", 2.0)                  # target = range_width × this (2:1 R/R)
+    ORB_ENTRY_CUTOFF_HOUR: int = _int("ORB_ENTRY_CUTOFF_HOUR", 15)
+    ORB_ENTRY_CUTOFF_MINUTE: int = _int("ORB_ENTRY_CUTOFF_MINUTE", 0)
     ORB_EXIT_HOUR: int = _int("ORB_EXIT_HOUR", 15)
     ORB_EXIT_MINUTE: int = _int("ORB_EXIT_MINUTE", 45)
 
