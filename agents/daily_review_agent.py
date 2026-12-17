@@ -24,10 +24,10 @@ You will receive:
 
 Your job:
   - For each round-trip, explain *why* it won or lost. Reference the entry/exit \
-prices, timing, and the strategy's logic (gap fill, ORB breakout, momentum \
-continuation, midday reversal, VWAP mean reversion, PM momentum).
+prices, timing, and the strategy's logic (oversold bounce: RSI(2) \
+dip in an uptrend).
   - Identify any patterns across today's trades (e.g. "all morning longs lost \
-because the trend was down", "VWAP entries triggered too early").
+because the trend was down", "entries triggered too early").
   - Suggest concrete parameter changes if the data supports them. Reference the \
 parameter name and propose a new value with reasoning. If today's sample is too \
 small to justify a change, say so.
@@ -174,43 +174,9 @@ class DailyReviewAgent:
 
     def _build_params(self) -> str:
         return (
-            "Gap Fill:\n"
-            f"  GAP_MIN_PCT={config.GAP_MIN_PCT}  GAP_MAX_PCT={config.GAP_MAX_PCT}  "
-            f"GAP_STOP_MULT={config.GAP_STOP_MULT}  GAP_EXIT_HOUR={config.GAP_EXIT_HOUR}\n"
-            "\n"
-            "Opening Range Breakout (ORB):\n"
-            f"  ORB_RANGE_MINUTES={config.ORB_RANGE_MINUTES}  "
-            f"ORB_MIN_RANGE_PCT={config.ORB_MIN_RANGE_PCT}  ORB_MAX_RANGE_PCT={config.ORB_MAX_RANGE_PCT}\n"
-            f"  ORB_BREAKOUT_BUFFER_PCT={config.ORB_BREAKOUT_BUFFER_PCT}  "
-            f"ORB_VOLUME_MULT={config.ORB_VOLUME_MULT}  ORB_TARGET_MULT={config.ORB_TARGET_MULT}\n"
-            f"  ORB_EXIT_HOUR={config.ORB_EXIT_HOUR}  ORB_EXIT_MINUTE={config.ORB_EXIT_MINUTE}\n"
-            "\n"
-            "Momentum:\n"
-            f"  MOM_MIN_MOVE_PCT={config.MOM_MIN_MOVE_PCT}  MOM_MAX_MOVE_PCT={config.MOM_MAX_MOVE_PCT}  "
-            f"MOM_EXIT_HOUR={config.MOM_EXIT_HOUR}\n"
-            f"  MOM_ALLOW_OVERNIGHT={config.MOM_ALLOW_OVERNIGHT}  "
-            f"MOM_OVERNIGHT_EXIT_HOUR={config.MOM_OVERNIGHT_EXIT_HOUR}\n"
-            "\n"
-            "Midday Reversal:\n"
-            f"  MDR_MIN_EXTREME_PCT={config.MDR_MIN_EXTREME_PCT}  "
-            f"MDR_MAX_EXTREME_PCT={config.MDR_MAX_EXTREME_PCT}  MDR_STOP_PCT={config.MDR_STOP_PCT}\n"
-            f"  MDR_WINDOW_START_HOUR={config.MDR_WINDOW_START_HOUR}  "
-            f"MDR_WINDOW_END_HOUR={config.MDR_WINDOW_END_HOUR}  "
-            f"MDR_TARGET_FRACTION={config.MDR_TARGET_FRACTION}  MDR_EXIT_HOUR={config.MDR_EXIT_HOUR}\n"
-            "\n"
-            "VWAP Mean Reversion:\n"
-            f"  VWAP_SIGMA={config.VWAP_SIGMA}  VWAP_SIGMA_SHORT={config.VWAP_SIGMA_SHORT}  "
-            f"VWAP_MIN_BARS={config.VWAP_MIN_BARS}\n"
-            f"  VWAP_ROLLING_WINDOW={config.VWAP_ROLLING_WINDOW}  "
-            f"VWAP_STOP_SIGMA={config.VWAP_STOP_SIGMA}  "
-            f"VWAP_TARGET_REVERSION_PCT={config.VWAP_TARGET_REVERSION_PCT}\n"
-            f"  VWAP_MAX_TRADES={config.VWAP_MAX_TRADES}  VWAP_COOLDOWN_BARS={config.VWAP_COOLDOWN_BARS}  "
-            f"VWAP_ENTRY_CUTOFF_HOUR={config.VWAP_ENTRY_CUTOFF_HOUR}\n"
-            f"  VWAP_EXIT_HOUR={config.VWAP_EXIT_HOUR}  VWAP_EXIT_MINUTE={config.VWAP_EXIT_MINUTE}\n"
-            "\n"
-            "PM Momentum:\n"
-            f"  PMM_MIN_MOVE_PCT={config.PMM_MIN_MOVE_PCT}  PMM_MAX_MOVE_PCT={config.PMM_MAX_MOVE_PCT}  "
-            f"PMM_TARGET_MULT={config.PMM_TARGET_MULT}\n"
-            f"  PMM_ENTRY_HOUR={config.PMM_ENTRY_HOUR}:{config.PMM_ENTRY_MINUTE:02d}  "
-            f"PMM_EXIT_HOUR={config.PMM_EXIT_HOUR}:{config.PMM_EXIT_MINUTE:02d}\n"
+            "Oversold Bounce (OSB):\n"
+            f"  OSB_RSI_PERIOD={config.OSB_RSI_PERIOD}  OSB_RSI_ENTRY={config.OSB_RSI_ENTRY}  "
+            f"OSB_RSI_EXIT={config.OSB_RSI_EXIT}\n"
+            f"  OSB_MA_PERIOD={config.OSB_MA_PERIOD}  OSB_MAX_HOLD_DAYS={config.OSB_MAX_HOLD_DAYS}  "
+            f"OSB_ENTRY_HOUR={config.OSB_ENTRY_HOUR}:{config.OSB_ENTRY_MINUTE:02d}\n"
         )

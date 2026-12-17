@@ -66,8 +66,6 @@ class MarketResearchAgent:
             f"\nSector ETFs:\n{sector_lines}\n"
             f"\nVolatility (VIXY):\n{vix_line}\n"
             f"\nStrategy parameters today:\n"
-            f"  gap_fill  : trade gaps {config.GAP_MIN_PCT:.1%}–{config.GAP_MAX_PCT:.1%}, exit by {config.GAP_EXIT_HOUR}:00\n"
-            f"  orb       : {config.ORB_RANGE_MINUTES}-min range, exit by {config.ORB_EXIT_HOUR}:{config.ORB_EXIT_MINUTE:02d}\n"
-            f"  momentum  : >{config.MOM_MIN_MOVE_PCT:.1%} 30-min move, exit by {config.MOM_EXIT_HOUR}:00\n"
+            f"  oversold_bounce: RSI({config.OSB_RSI_PERIOD}) < {config.OSB_RSI_ENTRY:g} above {config.OSB_MA_PERIOD}-day SMA, exit RSI > {config.OSB_RSI_EXIT:g} or {config.OSB_MAX_HOLD_DAYS} days\n"
             f"==============================="
         )

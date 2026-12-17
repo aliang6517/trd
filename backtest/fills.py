@@ -1,6 +1,6 @@
 """
 Shared fill, cost and performance-metric helpers for every backtest in this
-package (main, osb, mdr, atf, trend).
+package (main, osb).
 
 Fill conventions (see also backtest/engine.py):
   * A signal produced from bar t's close fills at bar t+1's OPEN (intraday) or

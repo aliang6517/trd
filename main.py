@@ -2,7 +2,7 @@
 Trading Bot — main entry point.
 
 Architecture:
-  Execution is purely algorithmic. Seven strategies run on a deterministic
+  Execution is purely algorithmic. One strategy (Oversold Bounce) runs on a deterministic
   signal loop every 60 seconds. No AI is involved in trade decisions.
 
   Two Claude-powered advisory agents run on a separate schedule:
@@ -18,14 +18,7 @@ Tick flow (every 60s during market hours):
   5. ExecutionService → submit market order
   6. PortfolioService → record fill, mark-to-market, persist snapshot
 
-Strategy priority order (signals are processed in this order each tick):
-  1. GapFillStrategy         — fires at 9:30 ET on qualifying gaps
-  2. ORBStrategy             — fires after 9:45 ET on range breakouts
-  3. MomentumStrategy        — fires at 10:00 ET on 30-min trend continuation
-  4. MidDayReversalStrategy  — fires 12:00–14:00 ET on midday exhaustion moves
-  5. VWAPReversionStrategy   — fires 10:00–14:30 ET on VWAP sigma extremes
-  6. VWAPTrendStrategy       — fires 10:30–14:30 ET on sustained VWAP slope
-  7. PMmomentumStrategy      — fires at 15:00 ET on afternoon levered-ETF rebalancing
+Strategy: OversoldBounceStrategy — fires at 15:50 ET on RSI(2) dips in an uptrend.
 """
 import argparse
 import logging
@@ -37,14 +30,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 
 from agents.daily_review_agent import DailyReviewAgent
 from agents.market_research_agent import MarketResearchAgent
-from algo.gap_fill_strategy import GapFillStrategy
-from algo.midday_reversal_strategy import MidDayReversalStrategy
-from algo.momentum_strategy import MomentumStrategy
-from algo.orb_strategy import ORBStrategy
 from algo.oversold_bounce_strategy import OversoldBounceStrategy
-from algo.pm_momentum_strategy import PMmomentumStrategy
-from algo.vwap_reversion_strategy import VWAPReversionStrategy
-from algo.vwap_trend_strategy import VWAPTrendStrategy
 from config import config
 from core.event_bus import EventBus
 from core.state import state
@@ -68,8 +54,7 @@ SYMBOLS = ["SPY"]
 def warmup_strategies(data_svc: DataService, strategies: list) -> None:
     """
     Replay today's session bars through all strategies to rebuild their
-    internal state (session_open, VWAP accumulators, ORB range, morning_close,
-    session highs/lows, trend lookback deques, etc.).
+    internal state (session bookkeeping, daily-close history, etc.).
 
     Called once at startup so a late-started bot has correct state.
     No trades are executed — signals are generated but discarded.
@@ -99,12 +84,6 @@ def warmup_strategies(data_svc: DataService, strategies: list) -> None:
     # Reset _trade_taken for strategies that fired during warmup.
     # Their signal was never actually executed, so they should be allowed
     # to fire again on the next live bar if conditions still hold.
-    #
-    # Exception: strategies with a narrow, one-shot window (gap_fill fires
-    # only at 9:30, momentum only at 10:00, pm_momentum only at 15:00).
-    # For these, if the window has passed, the signal is gone regardless —
-    # on_bars() will return None because the time check fails, so resetting
-    # _trade_taken is harmless (they won't fire again anyway).
     for strategy in strategies:
         if strategy.name in fired and hasattr(strategy, "_trade_taken"):
             strategy._trade_taken = False
@@ -112,11 +91,6 @@ def warmup_strategies(data_svc: DataService, strategies: list) -> None:
                 "Warmup: reset _trade_taken for '%s' (signal was not executed).",
                 strategy.name,
             )
-
-    # VWAP strategies track trades_this_session — reset since none were executed
-    for strategy in strategies:
-        if hasattr(strategy, "_trades_this_session"):
-            strategy._trades_this_session = 0
 
     logger.info("Warmup complete. Strategies have correct session state.")
 
@@ -213,15 +187,8 @@ def main() -> None:
     portfolio_svc = PortfolioService(state, repo, bus)
     risk_svc = RiskService(state, bus)
 
-    # Strategies in priority order (first signal wins when flat)
+    # Active strategies
     strategies = [
-        # GapFillStrategy(),        # disabled: t=1.0, Y1 negative, 94% of P&L from 5 trades (stress test 2026-12) — 9:30 ET — fade opening gaps
-        # ORBStrategy(),            # disabled: PF 0.93 with risk-based sizing (2026-12) — 9:45 ET — opening range breakout
-        # MomentumStrategy(),       # disabled: -2.3%/yr net (SIP backtest, 2026-12) — 10:00 ET — 30-min momentum continuation
-        # MidDayReversalStrategy(), # disabled: -0.6%/yr, fails out-of-sample (2026-12) — 12:00–14:00 ET — fade midday extremes
-        # VWAPReversionStrategy(),  # disabled: 408 trades, PF 1.01 — churns and hogs the slot (2026-12) — 10:00–14:30 ET — VWAP mean reversion
-        # VWAPTrendStrategy(),      # disabled: gross edge 1.65x cost, negative at 4x slippage (stress test 2026-12) — 10:30–14:30 ET — VWAP trend following
-        # PMmomentumStrategy(),     # disabled: negative gross edge, negative in every perturbation (stress test 2026-12) — 15:00 ET — afternoon momentum
         OversoldBounceStrategy(),   # 15:50 ET — swing: buy RSI(2) oversold in uptrend
     ]
 

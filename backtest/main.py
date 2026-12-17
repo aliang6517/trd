@@ -1,10 +1,10 @@
 """
-Backtest runner — replays 1-minute bars through all strategies.
+Backtest runner — replays 1-minute bars through the Oversold Bounce strategy.
 
 Usage:
     python -m backtest.main                                # SPY, last 60 days
     python -m backtest.main --days 365                    # 1 year
-    python -m backtest.main --days 365 --symbols SPY,TSLA # multi-symbol
+    python -m backtest.main --days 365 --symbols SPY,QQQ  # multi-symbol
 
 Assumptions (see backtest/fills.py and backtest/engine.py):
   - A signal from bar t's close fills at bar t+1's OPEN, never the same bar.
@@ -19,9 +19,7 @@ Assumptions (see backtest/fills.py and backtest/engine.py):
     MAX_POSITION_PCT), no opposite-direction entry on a symbol that already has
     a position, and total gross notional <= MAX_GROSS_EXPOSURE_PCT of (realised)
     equity.  Neutral regime multiplier (1.0).
-  - Intraday-only strategies are flattened at the session's last-bar close.
-  - Reported both combined (shared capital) and per strategy STANDALONE
-    (own capital, one position per symbol at a time).
+  - Reported combined across symbols (shared capital).
   - Sharpe from a daily equity series incl. flat days, sqrt(252); every report
     includes buy-and-hold of the first symbol over the same window.
 """
@@ -37,14 +35,7 @@ from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
 
-from algo.gap_fill_strategy import GapFillStrategy
-from algo.midday_reversal_strategy import MidDayReversalStrategy
-from algo.momentum_strategy import MomentumStrategy
-from algo.orb_strategy import ORBStrategy
 from algo.oversold_bounce_strategy import OversoldBounceStrategy
-from algo.pm_momentum_strategy import PMmomentumStrategy
-from algo.vwap_reversion_strategy import VWAPReversionStrategy
-from algo.vwap_trend_strategy import VWAPTrendStrategy
 from backtest.engine import PortfolioRules, group_sessions, run_intraday, session_series
 from backtest.fills import (STARTING_CASH, Trade, buy_and_hold_metrics,
                             compute_metrics, metrics_line, print_benchmark)
@@ -142,30 +133,15 @@ def fetch_daily_closes(days: int, symbol: str = "SPY", end: datetime | None = No
     return closes
 
 
-STRATEGY_NAMES = ["gap_fill", "orb", "momentum", "midday_reversal", "vwap_reversion",
-                  "vwap_trend", "pm_momentum", "oversold_bounce"]
-# Keep in sync with the strategies enabled in main.py
-LIVE_STRATEGY_NAMES = {"oversold_bounce"}
+STRATEGY_NAME = "oversold_bounce"
 
 
-def _make_strategies(symbol: str, daily_closes: list[float] | None = None,
-                     only: str | None = None) -> list:
-    """Create a fresh set of strategy instances targeting a specific symbol."""
-    strategies = [
-        GapFillStrategy(),
-        ORBStrategy(),
-        MomentumStrategy(),
-        MidDayReversalStrategy(),
-        VWAPReversionStrategy(),
-        VWAPTrendStrategy(),
-        PMmomentumStrategy(),
-        OversoldBounceStrategy(daily_closes=daily_closes),
-    ]
-    # Override the SYMBOL attribute so each strategy processes the right ticker
+def _make_strategies(symbol: str, daily_closes: list[float] | None = None) -> list:
+    """Create a fresh strategy instance targeting a specific symbol."""
+    strategies = [OversoldBounceStrategy(daily_closes=daily_closes)]
+    # Override the SYMBOL attribute so the strategy processes the right ticker
     for s in strategies:
         s.SYMBOL = symbol
-    if only is not None:
-        strategies = [s for s in strategies if s.name == only]
     return strategies
 
 
@@ -194,14 +170,10 @@ def make_rules() -> PortfolioRules:
 
 
 def run_backtest(sessions, symbols: list[str],
-                 daily_closes_by_symbol: dict[str, list[float]],
-                 only: str | None = None,
-                 include: set[str] | None = None) -> list[Trade]:
-    """Combined run (only=None, shared capital) or one strategy standalone.
-    include: restrict the combined run to these strategy names."""
+                 daily_closes_by_symbol: dict[str, list[float]]) -> list[Trade]:
+    """Run OSB across the given symbols (shared capital)."""
     strategies_by_symbol = {
-        sym: [s for s in _make_strategies(sym, daily_closes=daily_closes_by_symbol.get(sym), only=only)
-              if include is None or s.name in include]
+        sym: _make_strategies(sym, daily_closes=daily_closes_by_symbol.get(sym))
         for sym in symbols
     }
     return run_intraday(sessions, strategies_by_symbol, make_sizer(), STARTING_CASH,
@@ -212,8 +184,7 @@ def run_backtest(sessions, symbols: list[str],
 # Results
 # ---------------------------------------------------------------------------
 
-def print_results(sessions, combined: list[Trade], standalone: dict[str, list[Trade]],
-                  days: int, symbols: list[str]) -> None:
+def print_results(sessions, trades: list[Trade], days: int, symbols: list[str]) -> None:
     dates, opens, closes = session_series(sessions)
     bench_sym = symbols[0]
     bench = buy_and_hold_metrics(dates, opens[bench_sym], closes[bench_sym], STARTING_CASH)
@@ -227,35 +198,23 @@ def print_results(sessions, combined: list[Trade], standalone: dict[str, list[Tr
     print(f"  Benchmark: buy & hold {bench_sym}  return={bench.return_pct:+.2f}%  "
           f"Sharpe={bench.sharpe:.2f}  maxDD=-{bench.max_dd_pct:.2f}%\n")
 
-    print("  Per strategy, STANDALONE (own $%s capital, one position at a time):" % f"{STARTING_CASH:,.0f}")
-    for name in STRATEGY_NAMES:
-        tr = standalone.get(name, [])
-        m = compute_metrics(tr, dates, closes, STARTING_CASH)
-        print(metrics_line(name, m, bench))
+    cm = compute_metrics(trades, dates, closes, STARTING_CASH)
+    print(metrics_line(STRATEGY_NAME, cm, bench))
+    print(f"  Costs paid: slippage=${sum(t.slippage for t in trades):,.2f}  "
+          f"fees=${sum(t.fees for t in trades):,.2f}  borrow=${sum(t.borrow for t in trades):,.2f}")
     print()
 
-    cm = compute_metrics(combined, dates, closes, STARTING_CASH)
-    print("  COMBINED (all strategies, shared capital):")
-    print(metrics_line("combined", cm, bench))
-    print(f"  Costs paid: slippage=${sum(t.slippage for t in combined):,.2f}  "
-          f"fees=${sum(t.fees for t in combined):,.2f}  borrow=${sum(t.borrow for t in combined):,.2f}")
-    print()
+    reasons: dict[str, int] = {}
+    for t in trades:
+        reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
+    if reasons:
+        print(f"    {STRATEGY_NAME:18s} exits: " + "  ".join(f"{r}={n}" for r, n in sorted(reasons.items())))
 
-    # Exit-reason mix per strategy (combined run)
-    for name in STRATEGY_NAMES:
-        st = [t for t in combined if t.strategy == name]
-        if not st:
-            continue
-        reasons: dict[str, int] = {}
-        for t in st:
-            reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
-        print(f"    {name:18s} exits: " + "  ".join(f"{r}={n}" for r, n in sorted(reasons.items())))
-
-    print("\n  Trade log (combined):")
+    print("\n  Trade log:")
     print(f"  {'date':10s}  {'sym':5s}  {'strat':16s}  {'dir':5s}  {'entry':>8s}  {'exit':>8s}  "
           f"{'qty':>8s}  {'net_pnl':>9s}  reason")
     print(f"  {'-' * 100}")
-    for t in sorted(combined, key=lambda t: t.entry_time):
+    for t in sorted(trades, key=lambda t: t.entry_time):
         print(
             f"  {t.entry_time.astimezone(ET).strftime('%Y-%m-%d'):10s}  "
             f"{t.symbol:5s}  {t.strategy:16s}  {t.direction:5s}  "
@@ -269,11 +228,9 @@ def print_results(sessions, combined: list[Trade], standalone: dict[str, list[Tr
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Backtest intraday strategies")
+    parser = argparse.ArgumentParser(description="Backtest the Oversold Bounce strategy")
     parser.add_argument("--days", type=int, default=60, help="Calendar days to backtest")
     parser.add_argument("--symbols", type=str, default="SPY", help="Comma-separated symbols (default: SPY)")
-    parser.add_argument("--strategies", type=str, default="all",
-                        help="Comma-separated strategy names for the combined run, 'all', or 'live' (the set enabled in main.py)")
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     args = parser.parse_args()
 
@@ -290,13 +247,5 @@ if __name__ == "__main__":
     daily_closes_by_symbol = {sym: fetch_daily_closes(400, sym, end=first_bar) for sym in symbols}
     sessions = group_sessions(bars)
 
-    if args.strategies == "all":
-        include = None
-    elif args.strategies == "live":
-        include = LIVE_STRATEGY_NAMES
-    else:
-        include = {n.strip() for n in args.strategies.split(",")}
-    combined = run_backtest(sessions, symbols, daily_closes_by_symbol, include=include)
-    standalone = {name: run_backtest(sessions, symbols, daily_closes_by_symbol, only=name)
-                  for name in STRATEGY_NAMES if include is None or name in include}
-    print_results(sessions, combined, standalone, args.days, symbols)
+    trades = run_backtest(sessions, symbols, daily_closes_by_symbol)
+    print_results(sessions, trades, args.days, symbols)

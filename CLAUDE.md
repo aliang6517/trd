@@ -1,7 +1,7 @@
 # Trading Bot — Project Guide
 
 ## Overview
-A Python trading bot running 8 strategies on SPY via Alpaca. Services handle data, risk, execution, and portfolio management, communicating through a shared state and event bus. A sentiment service detects market regime at open and adjusts strategy behavior dynamically.
+A Python trading bot running a single strategy (Oversold Bounce, OSB) on SPY via Alpaca. Services handle data, risk, execution, and portfolio management, communicating through a shared state and event bus. A sentiment service detects market regime at open and scales position size accordingly.
 
 ## Stack
 - **Language**: Python 3.11+
@@ -24,14 +24,7 @@ trd/
 ├── main.py               # entry point — APScheduler + signal loop
 ├── config.py             # loads all env vars with defaults
 ├── algo/                 # strategy implementations
-│   ├── gap_fill_strategy.py
-│   ├── orb_strategy.py
-│   ├── momentum_strategy.py
-│   ├── midday_reversal_strategy.py
-│   ├── vwap_reversion_strategy.py
-│   ├── vwap_trend_strategy.py
-│   ├── pm_momentum_strategy.py
-│   └── oversold_bounce_strategy.py
+│   └── oversold_bounce_strategy.py   # the only strategy
 ├── services/
 │   ├── data_service.py        # Alpaca bar fetching
 │   ├── risk_service.py        # signal validation, sizing, regime multiplier
@@ -48,11 +41,11 @@ trd/
 │   ├── daily_review_agent.py
 │   └── market_research_agent.py
 └── backtest/
-    ├── main.py           # intraday 1-min bar replay (all strategies)
+    ├── main.py           # intraday 1-min bar replay (OSB)
     ├── osb.py            # OSB parameter grid search
-    ├── mdr.py            # MDR parameter grid search
-    ├── atf.py            # ATF parameter grid search
-    └── trend.py          # daily trend-following replay
+    ├── engine.py         # shared bar-replay engine
+    ├── fills.py          # fill/cost model and metrics
+    └── grid.py           # grid-search helper
 ```
 
 ## Running Locally
@@ -92,6 +85,6 @@ docker compose logs -f
 ## Key Design Decisions
 - **Paper trading first**: `DRY_RUN=true` and `PAPER_TRADING=true` by default.
 - **Risk before execution**: RiskService validates all signals (daily loss limit, regime checks, position sizing) before any order reaches ExecutionService.
-- **Dynamic regime adaptation**: SentimentService computes regime at 9:31 AM ET. VWAP strategies flip sigma thresholds based on regime. Crisis mode blocks longs entirely.
-- **Overnight strategies**: Oversold Bounce (`allow_overnight=True`) holds positions across sessions. All other strategies are intraday only.
+- **Dynamic regime adaptation**: SentimentService computes regime at 9:31 AM ET. Regime scales position size. Crisis mode blocks longs entirely.
+- **Overnight strategies**: Oversold Bounce (`allow_overnight=True`) holds positions across sessions (the only strategy).
 - **Signal flow**: Strategy `on_bars()` -> Signal -> RiskService -> ExecutionService -> PortfolioService.

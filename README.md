@@ -1,6 +1,6 @@
-# TRD — Multi-Strategy SPY Trading Bot
+# TRD — SPY Oversold Bounce Trading Bot
 
-Local python trading with multiple algorithmic strategies. Backtested to ~29% return for the last 365 days. Model parameters were not fitted to maximize backtested returns. Params can be freely adjusted in the environment file. Strategies here are ones that I found to be feasible for 1-minute bars. Tiktok quants have told me MACD is a useless lagging indicator so we use it only for trend analysis.
+Local python trading bot running a single algorithmic strategy (Oversold Bounce). Params can be freely adjusted in the environment file.
 
 ## Quick Start
 
@@ -24,19 +24,7 @@ The bot persists its SQLite database via a volume mount at `./data/`.
 
 ## Strategies
 
-### Intraday (1-minute bars, exit same day)
-
-| Strategy | Entry Window | Core Idea |
-|---|---|---|
-| **Gap Fill** | 9:30 ET | Fade opening gaps toward yesterday's close |
-| **ORB** | After first 15 min | Breakout past the opening range with volume confirmation |
-| **Momentum** | 10:00 ET | Ride material morning moves through midday |
-| **Midday Reversal** | 12:00–13:00 ET | Fade exhausted intraday moves during low-volume lunch window |
-| **VWAP Reversion** | 10:00–15:00 ET | Mean-revert when price deviates >1.5 sigma from session VWAP |
-| **VWAP Trend Following** | 10:30–14:30 ET | Ride sustained VWAP slope with trend, exit on exhaustion |
-| **PM Momentum** | 15:00 ET | Morning move predicts last-hour direction (ETF rebalancing flows) |
-
-### Swing (multi-day hold)
+### Oversold Bounce (swing, multi-day hold)
 
 | Strategy | Entry | Core Idea |
 |---|---|---|
@@ -56,29 +44,26 @@ The score maps to a regime: **bullish**, **neutral**, **bearish**, or **crisis**
 
 **How regime affects trading:**
 - **Position sizing**: bearish reduces to 75%, crisis to 50%
-- **VWAP strategies**: sigma thresholds flip — bearish regime makes it easier to short and harder to go long
 - **Crisis mode**: longs are blocked entirely by the risk service
 
 ---
 
 ## Risk Management
 
-- **Strength-scaled sizing**: `effective_pct = position_size_pct x max(strength, 0.5)`
+- **Risk-based sizing**: qty = equity x `RISK_PER_TRADE_PCT` x regime x strength / |entry - stop|, capped by `MAX_POSITION_PCT`
 - **Regime multiplier**: position size scales down in bearish/crisis regimes
 - **Daily loss limit**: kill switch at `MAX_DAILY_LOSS_PCT` (default 2%)
 - **DRY_RUN mode**: default on — logs orders without submitting
 - **Fractional shares**: supported for longs; shorts use whole shares only
-- **20-session trend filter**: most strategies skip signals against the prevailing trend
-- **Trend day filter**: MDR skips when morning move exceeds 2.5% (strong directional day)
+- **Trend filter**: OSB only buys while price is above its 200-day SMA
 
 ---
 
 ## Backtesting
 
 ```bash
-python backtest.py --days 60 --pos 0.25     # all strategies, 1-min bars
-python backtest_osb.py                       # OSB parameter grid search (864 combos)
-python backtest_mdr.py                       # MDR parameter grid search (3,840 combos)
+python -m backtest.main --days 365          # OSB, 1-min bars
+python -m backtest.osb --help              # OSB parameter grid search
 ```
 
 ---
@@ -91,10 +76,8 @@ All parameters are configurable via `.env` (see `.env.example`). Key settings:
 |---|---|---|
 | `DRY_RUN` | `true` | Simulate orders without submitting |
 | `PAPER_TRADING` | `true` | Use paper trading API endpoint |
-| `POSITION_SIZE_PCT` | `0.20` | Max position as % of cash |
 | `MAX_DAILY_LOSS_PCT` | `0.02` | Kill switch threshold |
 | `SENTIMENT_ENABLED` | `true` | Enable dynamic regime detection |
-| `VWAP_SIGMA` | `1.5` | VWAP long entry threshold |
 | `OSB_RSI_ENTRY` | `25` | Oversold bounce RSI entry threshold |
 
 ---
@@ -104,13 +87,6 @@ All parameters are configurable via `.env` (see `.env.example`). Key settings:
 ```
 main.py                         # APScheduler + signal loop
 ├── algo/                       # strategy implementations
-│   ├── gap_fill_strategy
-│   ├── orb_strategy
-│   ├── momentum_strategy
-│   ├── midday_reversal_strategy
-│   ├── vwap_reversion_strategy
-│   ├── vwap_trend_strategy
-│   ├── pm_momentum_strategy
 │   └── oversold_bounce_strategy
 ├── services/
 │   ├── data_service            # Alpaca bar fetching
@@ -124,9 +100,7 @@ main.py                         # APScheduler + signal loop
 │   └── state                   # shared state (regime, positions, P&L)
 ├── db/
 │   └── repository              # SQLite trade history with metadata
-├── backtest.py                 # intraday 1-min bar replay
-├── backtest_osb.py             # OSB parameter optimizer
-├── backtest_mdr.py             # MDR parameter optimizer
+├── backtest/                   # OSB replay (main.py) and grid search (osb.py)
 ├── Dockerfile
 └── docker-compose.yml
 ```

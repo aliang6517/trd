@@ -22,7 +22,7 @@ class Signal:
     symbol: str
     direction: Literal["long", "short"]
     strength: float          # 0.0 – 1.0
-    strategy: str            # "orb" | "gap_fill" | "momentum"
+    strategy: str            # "oversold_bounce"
     entry_price: Decimal
     stop_loss: Decimal
     take_profit: Decimal

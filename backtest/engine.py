@@ -1,6 +1,5 @@
 """
-Shared intraday bar-replay engine used by backtest/main.py, osb.py, mdr.py and
-atf.py.  Strategies in algo/ are untouched; this module only decides WHEN and
+Shared intraday bar-replay engine used by backtest/main.py and osb.py.  Strategies in algo/ are untouched; this module only decides WHEN and
 AT WHAT PRICE their signals fill (see backtest/fills.py for the conventions).
 
 Per bar t, per (strategy, symbol) slot:
@@ -32,7 +31,7 @@ from core.models import Bar, OpenPosition
 MOC_STRATEGIES = frozenset({"oversold_bounce"})
 # Strategies whose signal carries a take_profit that their own check_exit() never
 # enforces (informational only); the harness must not invent a target for them.
-NO_TARGET_STRATEGIES = frozenset({"oversold_bounce", "vwap_trend"})
+NO_TARGET_STRATEGIES = frozenset({"oversold_bounce"})
 
 # Legacy sizer: sizer(signal, reference_price, available_equity) -> qty (<= 0 means skip)
 # With `rules`: sizer(signal, reference_price, equity, gross_room) -> qty (<= 0 means skip)
