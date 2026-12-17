@@ -215,13 +215,13 @@ def main() -> None:
 
     # Strategies in priority order (first signal wins when flat)
     strategies = [
-        GapFillStrategy(),          # 9:30 ET — fade opening gaps
+        # GapFillStrategy(),        # disabled: t=1.0, Y1 negative, 94% of P&L from 5 trades (stress test 2026-12) — 9:30 ET — fade opening gaps
         # ORBStrategy(),            # disabled: PF 0.93 with risk-based sizing (2026-12) — 9:45 ET — opening range breakout
         # MomentumStrategy(),       # disabled: -2.3%/yr net (SIP backtest, 2026-12) — 10:00 ET — 30-min momentum continuation
         # MidDayReversalStrategy(), # disabled: -0.6%/yr, fails out-of-sample (2026-12) — 12:00–14:00 ET — fade midday extremes
         # VWAPReversionStrategy(),  # disabled: 408 trades, PF 1.01 — churns and hogs the slot (2026-12) — 10:00–14:30 ET — VWAP mean reversion
-        VWAPTrendStrategy(),        # 10:30–14:30 ET — VWAP trend following
-        PMmomentumStrategy(),       # 15:00 ET — afternoon momentum
+        # VWAPTrendStrategy(),      # disabled: gross edge 1.65x cost, negative at 4x slippage (stress test 2026-12) — 10:30–14:30 ET — VWAP trend following
+        # PMmomentumStrategy(),     # disabled: negative gross edge, negative in every perturbation (stress test 2026-12) — 15:00 ET — afternoon momentum
         OversoldBounceStrategy(),   # 15:50 ET — swing: buy RSI(2) oversold in uptrend
     ]
 

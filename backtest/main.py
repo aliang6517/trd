@@ -145,7 +145,7 @@ def fetch_daily_closes(days: int, symbol: str = "SPY", end: datetime | None = No
 STRATEGY_NAMES = ["gap_fill", "orb", "momentum", "midday_reversal", "vwap_reversion",
                   "vwap_trend", "pm_momentum", "oversold_bounce"]
 # Keep in sync with the strategies enabled in main.py
-LIVE_STRATEGY_NAMES = {"gap_fill", "vwap_trend", "pm_momentum", "oversold_bounce"}
+LIVE_STRATEGY_NAMES = {"oversold_bounce"}
 
 
 def _make_strategies(symbol: str, daily_closes: list[float] | None = None,
