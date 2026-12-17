@@ -14,7 +14,7 @@ Mechanism:
 
 Entry: the 10:00 AM bar close.
 Stop:   session open price (if trend fully reverses, the move is over).
-Target: entry ± 2× morning move (2:1 R/R).
+Target: entry ± 2x morning move (2:1 R/R).
 Time exit: MOM_EXIT_HOUR ET (default 15:00), or next morning at MOM_OVERNIGHT_EXIT_HOUR if
            MOM_ALLOW_OVERNIGHT is enabled.
 
@@ -83,7 +83,7 @@ class MomentumStrategy:
 
         sess_open = float(self._session_open)
         close = float(bar.close)
-        target_distance = abs(morning_move) * 2 * close   # 2× morning move
+        target_distance = abs(morning_move) * 2 * close   # 2x morning move
 
         if morning_move > 0:
             direction = "long"

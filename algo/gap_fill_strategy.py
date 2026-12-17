@@ -13,7 +13,7 @@ Mechanism:
 
 Entry: the 9:30 ET bar (first regular-session bar).
 Target: price returns to prev_session_close (gap fills).
-Stop:   gap extends by GAP_STOP_MULT × initial gap size.
+Stop:   gap extends by GAP_STOP_MULT x initial gap size.
 Time exit: GAP_EXIT_HOUR ET (default noon) — gap didn't fill, exit anyway.
 
 NOTE: Alpaca IEX feed includes pre-market bars from 8:00 ET. Session detection
