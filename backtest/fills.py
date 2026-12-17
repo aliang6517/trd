@@ -151,12 +151,6 @@ def build_trade(strategy: str, direction: str, symbol: str,
 # Intrabar stop / target resolution
 # ---------------------------------------------------------------------------
 
-def next_open_fill(opens: list[float], signal_idx: int) -> Optional[float]:
-    """Fill price for a signal generated on bar `signal_idx`: the NEXT bar's open."""
-    j = signal_idx + 1
-    return opens[j] if j < len(opens) else None
-
-
 def resolve_stop_target(direction: str, o: float, h: float, l: float,
                         stop: Optional[float], target: Optional[float]
                         ) -> Optional[tuple[str, float]]:

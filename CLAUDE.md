@@ -66,7 +66,6 @@ docker compose logs -f
 |---|---|
 | `ALPACA_API_KEY` | Alpaca API key |
 | `ALPACA_API_SECRET` | Alpaca API secret |
-| `ALPACA_BASE_URL` | Paper or live endpoint |
 | `DRY_RUN` | `true` to simulate orders without submitting |
 | `PAPER_TRADING` | `true` for paper, `false` for live trading |
 | `SENTIMENT_ENABLED` | `true` to enable regime detection at open |

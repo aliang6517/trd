@@ -7,7 +7,7 @@ import pytest
 
 from backtest.engine import group_sessions, run_intraday
 from backtest.fills import (COSTS, CostModel, Trade, build_trade, compute_metrics,
-                            next_open_fill, resolve_stop_target, sharpe_from_returns)
+                            resolve_stop_target, sharpe_from_returns)
 from core.models import Bar, Signal
 
 ZERO = CostModel(slippage_per_share=0.0, taf_per_share=0.0, sec_fee_rate=0.0,
@@ -17,12 +17,6 @@ ZERO = CostModel(slippage_per_share=0.0, taf_per_share=0.0, sec_fee_rate=0.0,
 # ---------------------------------------------------------------------------
 # Fills
 # ---------------------------------------------------------------------------
-
-def test_next_bar_open_fill():
-    opens = [100.0, 101.0, 102.0]
-    assert next_open_fill(opens, 0) == 101.0
-    assert next_open_fill(opens, 1) == 102.0
-    assert next_open_fill(opens, 2) is None      # no next bar -> no fill
 
 
 def test_long_stop_gap_through_fills_at_open():

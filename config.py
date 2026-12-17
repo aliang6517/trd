@@ -32,7 +32,6 @@ class Config:
     # Broker
     ALPACA_API_KEY: str = _require("ALPACA_API_KEY")
     ALPACA_API_SECRET: str = _require("ALPACA_API_SECRET")
-    ALPACA_BASE_URL: str = os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
 
     # Market data feed: "iex" (free, ~2-3% of volume) or "sip" (full consolidated
     # tape; real-time requires Alpaca Algo Trader Plus)

@@ -20,7 +20,6 @@ Exit:
 Position size: OSB_POSITION_PCT of portfolio (default 30%).
 Holds overnight (allow_overnight = True).
 """
-from collections import deque
 from datetime import date
 from decimal import Decimal
 from typing import Optional

@@ -43,11 +43,6 @@ class OpenPosition:
     strategy: str
     trade_id: str            # links entry + exit orders in DB
 
-    @property
-    def unrealized_pnl(self) -> Decimal:
-        """Placeholder — real calc done by PortfolioService with live prices."""
-        return Decimal(0)
-
 
 @dataclass
 class Order:

@@ -148,7 +148,6 @@ class SentimentService:
 
         self._state.sentiment_score = score
         self._state.regime = regime
-        self._state.sentiment_computed = True
 
         logger.info(
             "=== Market Regime: %s (score=%d) ===  components=%s",

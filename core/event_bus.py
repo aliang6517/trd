@@ -36,14 +36,4 @@ class EventBus:
 
 # Topics — centralised so they're easy to grep
 class Topics:
-    MARKET_BAR = "market.bar"
-    MARKET_QUOTE = "market.quote"
-    SIGNAL_GENERATED = "signal.generated"
-    SIGNAL_APPROVED = "signal.approved"
-    SIGNAL_REJECTED = "signal.rejected"
-    ORDER_SUBMITTED = "order.submitted"
-    ORDER_FILLED = "order.filled"
-    ORDER_CANCELLED = "order.cancelled"
-    ORDER_FAILED = "order.failed"
-    PORTFOLIO_UPDATED = "portfolio.updated"
     KILL_SWITCH = "kill.switch"
