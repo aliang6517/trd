@@ -155,7 +155,7 @@ class VWAPTrendStrategy:
             return None
 
         et_time = bar.timestamp.astimezone(ET)
-        session = bar.timestamp.date()
+        session = bar.timestamp.astimezone(ET).date()
 
         # Session rollover
         if self._session_date != session:
@@ -291,7 +291,7 @@ class VWAPTrendStrategy:
         close = float(bar.close)
 
         # Ingest bar into VWAP state (idempotent — skips if on_bars already consumed this ts)
-        session = bar.timestamp.date()
+        session = bar.timestamp.astimezone(ET).date()
         if self._session_date != session:
             # Shouldn't happen mid-position, but be safe
             return "session_rollover"

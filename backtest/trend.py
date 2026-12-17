@@ -10,6 +10,15 @@ Implements five strategies recommended for trend-following:
 
 All strategies use ATR-based position sizing (1% account risk per trade).
 
+Fill model (backtest/fills.py): a signal computed from day t's close fills at
+day t+1's OPEN (never the same close).  Stops are fixed at the prior close and
+checked intrabar with the day's high/low (gap-through fills at the open).
+Open positions are closed at the final close ("backtest_end").  Costs: slippage
+$0.01/share/side, FINRA TAF, SEC fee, 0.3%/yr short borrow (CostModel).
+Sharpe uses a daily mark-to-market equity series incl. flat days, sqrt(252).
+Each strategy is compared with buy & hold SPY over ITS OWN active window
+(first tradable day -> last day), so the warm-up period is excluded for both.
+
 Usage:
     python -m backtest.trend                   # 1-year backtest, default settings
     python -m backtest.trend --days 730        # 2-year backtest
@@ -30,10 +39,12 @@ from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
 
+from backtest.fills import (COSTS, STARTING_CASH, Trade, build_trade,
+                            buy_and_hold_metrics, compute_metrics, metrics_line,
+                            resolve_stop_target, to_date)
 from config import config
 
 ET = pytz.timezone("America/New_York")
-STARTING_CASH = 100_000.0
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +57,7 @@ def fetch_daily_bars(symbols: list[str], days: int) -> dict[str, pd.DataFrame]:
         api_key=config.ALPACA_API_KEY,
         secret_key=config.ALPACA_API_SECRET,
     )
-    end = datetime.now(timezone.utc)
+    end = datetime.now(timezone.utc) - timedelta(minutes=20)  # free SIP excludes last 15 min
     start = end - timedelta(days=days)
 
     result = {}
@@ -57,7 +68,7 @@ def fetch_daily_bars(symbols: list[str], days: int) -> dict[str, pd.DataFrame]:
             timeframe=TimeFrame.Day,
             start=start,
             end=end,
-            feed=DataFeed.IEX,
+            feed=DataFeed.SIP,
         )
         bar_set = client.get_stock_bars(request)
         raw_bars = bar_set[symbol]
@@ -190,42 +201,63 @@ def atr_position_size(
 
 
 # ---------------------------------------------------------------------------
-# Backtest trade record
+# Daily position book (single position, fills supplied by the caller)
 # ---------------------------------------------------------------------------
 
 @dataclass
-class TrendTrade:
-    strategy: str
-    direction: str
-    symbol: str
-    entry_date: datetime
-    exit_date: datetime
-    entry_price: float
-    exit_price: float
-    qty: int
-    stop_loss: float
-    exit_reason: str
-    gross_pnl: float
-    slippage: float
+class TrendRun:
+    trades: list[Trade]
+    start_date: object          # first day the strategy could trade (post warm-up)
+
+
+class DailyBook:
+    """Tracks one open position and realised equity for a daily-bar strategy."""
+
+    def __init__(self, strategy: str):
+        self.strategy = strategy
+        self.trades: list[Trade] = []
+        self.equity = STARTING_CASH
+        self.pos: dict | None = None
 
     @property
-    def net_pnl(self) -> float:
-        return self.gross_pnl - self.slippage
+    def in_trade(self) -> bool:
+        return self.pos is not None
 
+    def open(self, direction: str, symbol: str, date, ref: float, qty: float,
+             stop: float = 0.0) -> None:
+        self.pos = dict(direction=direction, symbol=symbol, date=date, ref=ref,
+                        qty=qty, stop=stop)
 
-SLIPPAGE_PER_SHARE = 0.02  # $0.02/share round-trip for daily holds
+    def close(self, date, ref: float, reason: str) -> None:
+        p = self.pos
+        t = build_trade(self.strategy, p["direction"], p["symbol"], p["date"], date,
+                        p["ref"], ref, p["qty"], reason)
+        self.trades.append(t)
+        self.equity += t.net_pnl
+        self.pos = None
+
+    def check_stop(self, row, reason: str) -> bool:
+        """Intrabar stop test with today's O/H/L; closes the position if hit."""
+        p = self.pos
+        if not p or p["stop"] <= 0:
+            return False
+        hit = resolve_stop_target(p["direction"], row["open"], row["high"], row["low"],
+                                  p["stop"], None)
+        if hit:
+            self.close(row["date"], hit[1], reason)
+            return True
+        return False
 
 
 # ---------------------------------------------------------------------------
 # Strategy 1: MA Crossover + ADX filter
 # ---------------------------------------------------------------------------
 
-def run_ma_crossover_adx(
-    df: pd.DataFrame, risk_pct: float
-) -> list[TrendTrade]:
+def run_ma_crossover_adx(df: pd.DataFrame, risk_pct: float) -> TrendRun:
     """
     50/200 SMA crossover, only enter when ADX > 25.
-    ATR trailing stop at 2×ATR. Exit when fast MA crosses below slow MA.
+    ATR trailing stop at 2xATR. Exit when fast MA crosses below slow MA.
+    Signals use day t's close and fill at day t+1's open.
     """
     FAST, SLOW, ADX_THRESH = 50, 200, 25
     ATR_MULT = 2.0
@@ -237,95 +269,58 @@ def run_ma_crossover_adx(
     adx_df = compute_adx(df, 14)
     df["adx"] = adx_df["adx"]
 
-    trades: list[TrendTrade] = []
-    equity = STARTING_CASH
-    in_trade = False
-    entry_price = 0.0
-    qty = 0
-    stop = 0.0
-    highest_since_entry = 0.0
-    entry_date = None
-
-    warmup = SLOW + 14  # need 200 SMA + ADX warmup
+    book = DailyBook("ma_crossover_adx")
+    stop = highest = 0.0
+    pend_entry = None       # (qty, stop)
+    pend_exit = None
+    warmup = SLOW + 14
 
     for i in range(warmup, len(df)):
         row = df.iloc[i]
-        close = row["close"]
-        atr = row["atr"]
+        close, atr = row["close"], row["atr"]
+        acted = False
 
-        if in_trade:
-            # Update trailing stop
-            highest_since_entry = max(highest_since_entry, close)
-            trailing_stop = highest_since_entry - ATR_MULT * atr
-            stop = max(stop, trailing_stop)
+        # 1) yesterday's decisions fill at today's open
+        if book.in_trade and pend_exit:
+            book.close(row["date"], row["open"], pend_exit)
+            acted = True
+        pend_exit = None
+        if not book.in_trade and pend_entry:
+            qty, stop = pend_entry
+            book.open("long", "SPY", row["date"], row["open"], qty, stop)
+            highest = df.iloc[i - 1]["close"]
+        pend_entry = None
 
-            exit_reason = None
-            # Exit: MA crossover reversal
+        # 2) intrabar stop (level fixed at the prior close)
+        if book.in_trade and book.check_stop(row, "trailing_stop"):
+            acted = True
+
+        # 3) end-of-day decisions
+        if book.in_trade:
+            highest = max(highest, close)
+            stop = max(stop, highest - ATR_MULT * atr)
+            book.pos["stop"] = stop
             if row["sma_fast"] < row["sma_slow"]:
-                exit_reason = "ma_cross_exit"
-            # Exit: trailing stop
-            elif close <= stop:
-                exit_reason = "trailing_stop"
-
-            if exit_reason:
-                gross_pnl = (close - entry_price) * qty
-                slippage = SLIPPAGE_PER_SHARE * qty
-                equity += gross_pnl - slippage
-                trades.append(TrendTrade(
-                    strategy="ma_crossover_adx",
-                    direction="long",
-                    symbol="SPY",
-                    entry_date=entry_date,
-                    exit_date=row["date"],
-                    entry_price=entry_price,
-                    exit_price=close,
-                    qty=qty,
-                    stop_loss=stop,
-                    exit_reason=exit_reason,
-                    gross_pnl=gross_pnl,
-                    slippage=slippage,
-                ))
-                in_trade = False
-        else:
-            # Entry: fast > slow, ADX > threshold
-            if (row["sma_fast"] > row["sma_slow"]
-                    and row["adx"] > ADX_THRESH
-                    and atr > 0):
-                # Check for fresh crossover (wasn't above yesterday)
+                pend_exit = "ma_cross_exit"
+        elif not acted:
+            if (row["sma_fast"] > row["sma_slow"] and row["adx"] > ADX_THRESH and atr > 0):
                 prev = df.iloc[i - 1]
-                if prev["sma_fast"] <= prev["sma_slow"] or not trades:
-                    qty = atr_position_size(equity, atr, risk_pct, ATR_MULT, close)
+                if prev["sma_fast"] <= prev["sma_slow"] or not book.trades:
+                    qty = atr_position_size(book.equity, atr, risk_pct, ATR_MULT, close)
                     if qty > 0:
-                        entry_price = close
-                        stop = close - ATR_MULT * atr
-                        highest_since_entry = close
-                        entry_date = row["date"]
-                        in_trade = True
+                        pend_entry = (qty, close - ATR_MULT * atr)
 
-    # Force close any open position
-    if in_trade:
+    if book.in_trade:
         last = df.iloc[-1]
-        gross_pnl = (last["close"] - entry_price) * qty
-        slippage = SLIPPAGE_PER_SHARE * qty
-        equity += gross_pnl - slippage
-        trades.append(TrendTrade(
-            strategy="ma_crossover_adx", direction="long", symbol="SPY",
-            entry_date=entry_date, exit_date=last["date"],
-            entry_price=entry_price, exit_price=last["close"],
-            qty=qty, stop_loss=stop, exit_reason="backtest_end",
-            gross_pnl=gross_pnl, slippage=slippage,
-        ))
-
-    return trades
+        book.close(last["date"], last["close"], "backtest_end")
+    return TrendRun(book.trades, df.iloc[warmup]["date"])
 
 
 # ---------------------------------------------------------------------------
 # Strategy 2: MACD with zero-line filter
 # ---------------------------------------------------------------------------
 
-def run_macd_zero_line(
-    df: pd.DataFrame, risk_pct: float
-) -> list[TrendTrade]:
+def run_macd_zero_line(df: pd.DataFrame, risk_pct: float) -> TrendRun:
     """
     MACD(12,26,9) crossover with zero-line filter.
     Long when MACD crosses above signal AND MACD > 0.
@@ -340,94 +335,58 @@ def run_macd_zero_line(
     df["macd_hist"] = histogram
     df["atr"] = compute_atr(df, 14)
 
-    trades: list[TrendTrade] = []
-    equity = STARTING_CASH
-    in_trade = False
-    entry_price = 0.0
-    qty = 0
-    stop = 0.0
-    highest_since_entry = 0.0
-    entry_date = None
-
-    warmup = 40  # enough for MACD + ATR
+    book = DailyBook("macd_zero_line")
+    stop = highest = 0.0
+    pend_entry = None
+    pend_exit = None
+    warmup = 40
 
     for i in range(warmup, len(df)):
         row = df.iloc[i]
         prev = df.iloc[i - 1]
-        close = row["close"]
-        atr = row["atr"]
+        close, atr = row["close"], row["atr"]
+        acted = False
 
-        if in_trade:
-            highest_since_entry = max(highest_since_entry, close)
-            trailing_stop = highest_since_entry - ATR_MULT * atr
-            stop = max(stop, trailing_stop)
+        if book.in_trade and pend_exit:
+            book.close(row["date"], row["open"], pend_exit)
+            acted = True
+        pend_exit = None
+        if not book.in_trade and pend_entry:
+            qty, stop = pend_entry
+            book.open("long", "SPY", row["date"], row["open"], qty, stop)
+            highest = prev["close"]
+        pend_entry = None
 
-            exit_reason = None
-            # MACD crosses below signal line
+        if book.in_trade and book.check_stop(row, "trailing_stop"):
+            acted = True
+
+        if book.in_trade:
+            highest = max(highest, close)
+            stop = max(stop, highest - ATR_MULT * atr)
+            book.pos["stop"] = stop
             if row["macd"] < row["macd_signal"] and prev["macd"] >= prev["macd_signal"]:
-                exit_reason = "macd_cross_exit"
-            elif close <= stop:
-                exit_reason = "trailing_stop"
-
-            if exit_reason:
-                gross_pnl = (close - entry_price) * qty
-                slippage = SLIPPAGE_PER_SHARE * qty
-                equity += gross_pnl - slippage
-                trades.append(TrendTrade(
-                    strategy="macd_zero_line",
-                    direction="long",
-                    symbol="SPY",
-                    entry_date=entry_date,
-                    exit_date=row["date"],
-                    entry_price=entry_price,
-                    exit_price=close,
-                    qty=qty,
-                    stop_loss=stop,
-                    exit_reason=exit_reason,
-                    gross_pnl=gross_pnl,
-                    slippage=slippage,
-                ))
-                in_trade = False
-        else:
-            # Entry: MACD crosses above signal AND MACD > 0 (zero-line filter)
-            if (row["macd"] > row["macd_signal"]
-                    and prev["macd"] <= prev["macd_signal"]
-                    and row["macd"] > 0
-                    and atr > 0):
-                qty = atr_position_size(equity, atr, risk_pct, ATR_MULT, close)
+                pend_exit = "macd_cross_exit"
+        elif not acted:
+            if (row["macd"] > row["macd_signal"] and prev["macd"] <= prev["macd_signal"]
+                    and row["macd"] > 0 and atr > 0):
+                qty = atr_position_size(book.equity, atr, risk_pct, ATR_MULT, close)
                 if qty > 0:
-                    entry_price = close
-                    stop = close - ATR_MULT * atr
-                    highest_since_entry = close
-                    entry_date = row["date"]
-                    in_trade = True
+                    pend_entry = (qty, close - ATR_MULT * atr)
 
-    if in_trade:
+    if book.in_trade:
         last = df.iloc[-1]
-        gross_pnl = (last["close"] - entry_price) * qty
-        slippage = SLIPPAGE_PER_SHARE * qty
-        equity += gross_pnl - slippage
-        trades.append(TrendTrade(
-            strategy="macd_zero_line", direction="long", symbol="SPY",
-            entry_date=entry_date, exit_date=last["date"],
-            entry_price=entry_price, exit_price=last["close"],
-            qty=qty, stop_loss=stop, exit_reason="backtest_end",
-            gross_pnl=gross_pnl, slippage=slippage,
-        ))
-
-    return trades
+        book.close(last["date"], last["close"], "backtest_end")
+    return TrendRun(book.trades, df.iloc[warmup]["date"])
 
 
 # ---------------------------------------------------------------------------
 # Strategy 3: Donchian Channel Breakout
 # ---------------------------------------------------------------------------
 
-def run_donchian_breakout(
-    df: pd.DataFrame, risk_pct: float
-) -> list[TrendTrade]:
+def run_donchian_breakout(df: pd.DataFrame, risk_pct: float) -> TrendRun:
     """
     20-day Donchian channel breakout entry, 10-day channel exit.
-    ATR-based position sizing.
+    ATR-based position sizing; fixed 2xATR backup stop.
     """
     ENTRY_PERIOD, EXIT_PERIOD = 20, 10
     ATR_MULT = 2.0
@@ -441,89 +400,53 @@ def run_donchian_breakout(
     df["exit_lower"] = exit_lower.shift(1)
     df["atr"] = compute_atr(df, 14)
 
-    trades: list[TrendTrade] = []
-    equity = STARTING_CASH
-    in_trade = False
-    entry_price = 0.0
-    qty = 0
-    stop = 0.0
-    entry_date = None
-
+    book = DailyBook("donchian_breakout")
+    pend_entry = None
+    pend_exit = None
     warmup = ENTRY_PERIOD + 5
 
     for i in range(warmup, len(df)):
         row = df.iloc[i]
-        close = row["close"]
-        atr = row["atr"]
+        close, atr = row["close"], row["atr"]
+        acted = False
 
-        if in_trade:
-            exit_reason = None
-            # Exit: close below 10-day exit channel
+        if book.in_trade and pend_exit:
+            book.close(row["date"], row["open"], pend_exit)
+            acted = True
+        pend_exit = None
+        if not book.in_trade and pend_entry:
+            qty, stop = pend_entry
+            book.open("long", "SPY", row["date"], row["open"], qty, stop)
+        pend_entry = None
+
+        if book.in_trade and book.check_stop(row, "atr_stop"):
+            acted = True
+
+        if book.in_trade:
             if close < row["exit_lower"]:
-                exit_reason = "channel_exit"
-            # Backup: ATR stop
-            elif close <= stop:
-                exit_reason = "atr_stop"
-
-            if exit_reason:
-                gross_pnl = (close - entry_price) * qty
-                slippage = SLIPPAGE_PER_SHARE * qty
-                equity += gross_pnl - slippage
-                trades.append(TrendTrade(
-                    strategy="donchian_breakout",
-                    direction="long",
-                    symbol="SPY",
-                    entry_date=entry_date,
-                    exit_date=row["date"],
-                    entry_price=entry_price,
-                    exit_price=close,
-                    qty=qty,
-                    stop_loss=stop,
-                    exit_reason=exit_reason,
-                    gross_pnl=gross_pnl,
-                    slippage=slippage,
-                ))
-                in_trade = False
-        else:
-            # Entry: close breaks above 20-day high
-            if (pd.notna(row["entry_upper"])
-                    and close > row["entry_upper"]
-                    and atr > 0):
-                qty = atr_position_size(equity, atr, risk_pct, ATR_MULT, close)
+                pend_exit = "channel_exit"
+        elif not acted:
+            if pd.notna(row["entry_upper"]) and close > row["entry_upper"] and atr > 0:
+                qty = atr_position_size(book.equity, atr, risk_pct, ATR_MULT, close)
                 if qty > 0:
-                    entry_price = close
-                    stop = close - ATR_MULT * atr
-                    entry_date = row["date"]
-                    in_trade = True
+                    pend_entry = (qty, close - ATR_MULT * atr)
 
-    if in_trade:
+    if book.in_trade:
         last = df.iloc[-1]
-        gross_pnl = (last["close"] - entry_price) * qty
-        slippage = SLIPPAGE_PER_SHARE * qty
-        equity += gross_pnl - slippage
-        trades.append(TrendTrade(
-            strategy="donchian_breakout", direction="long", symbol="SPY",
-            entry_date=entry_date, exit_date=last["date"],
-            entry_price=entry_price, exit_price=last["close"],
-            qty=qty, stop_loss=stop, exit_reason="backtest_end",
-            gross_pnl=gross_pnl, slippage=slippage,
-        ))
-
-    return trades
+        book.close(last["date"], last["close"], "backtest_end")
+    return TrendRun(book.trades, df.iloc[warmup]["date"])
 
 
 # ---------------------------------------------------------------------------
 # Strategy 4: Dual Momentum (SPY vs AGG rotation)
 # ---------------------------------------------------------------------------
 
-def run_dual_momentum(
-    data: dict[str, pd.DataFrame], risk_pct: float
-) -> list[TrendTrade]:
+def run_dual_momentum(data: dict[str, pd.DataFrame], risk_pct: float) -> TrendRun:
     """
     Gary Antonacci's Dual Momentum:
     - Compare 12-month returns of SPY vs AGG
     - Absolute filter: only invest if winner's return > 0
-    - Rebalance monthly
+    - Rebalance monthly (decision at the close, rotation fills next open)
     - ATR sizing on the chosen instrument
     """
     LOOKBACK = 252  # ~12 months of trading days
@@ -532,41 +455,52 @@ def run_dual_momentum(
     spy = data["SPY"].copy()
     agg = data.get("AGG")
     if agg is None or len(agg) < LOOKBACK + 50:
-        print("  [dual_momentum] Insufficient AGG data — skipping.")
-        return []
+        print("  [dual_momentum] Insufficient AGG data - skipping.")
+        return TrendRun([], None)
 
     spy["atr"] = compute_atr(spy, 14)
 
-    # Align on dates
     spy = spy.set_index("date")
     agg = agg.set_index("date")
     common = spy.index.intersection(agg.index).sort_values()
+    frames = {"SPY": spy, "AGG": agg}
 
-    trades: list[TrendTrade] = []
-    equity = STARTING_CASH
-    in_trade = False
-    holding = ""  # "SPY" or "AGG" or ""
-    entry_price = 0.0
-    qty = 0
-    entry_date = None
+    book = DailyBook("dual_momentum")
+    holding = ""              # instrument currently held (after fills)
+    pending = None            # (new_holding, atr_for_sizing) decided yesterday
     bars_since_rebal = 0
 
     for idx in range(LOOKBACK, len(common)):
         today = common[idx]
+
+        # 1) yesterday's rotation fills at today's open
+        if pending is not None:
+            new_holding, atr_val = pending
+            pending = None
+            if book.in_trade and new_holding != holding:
+                book.close(today, frames[holding].loc[today, "open"], "rotation")
+                holding = ""
+            if not book.in_trade and new_holding:
+                price = frames[new_holding].loc[today, "open"]
+                qty = atr_position_size(book.equity, atr_val, risk_pct * 3, 2.0, price)
+                # Dual momentum uses larger sizing since it's a slow rotator
+                qty = max(qty, int(book.equity * 0.9 / price))  # ~90% invested
+                if qty > 0:
+                    book.open("long", new_holding, today, price, qty)
+                    holding = new_holding
+
+        # 2) decision at today's close
         spy_close = spy.loc[today, "close"]
         agg_close = agg.loc[today, "close"]
-
         lookback_date = common[idx - LOOKBACK]
         spy_ret = (spy_close / spy.loc[lookback_date, "close"]) - 1
         agg_ret = (agg_close / agg.loc[lookback_date, "close"]) - 1
 
         bars_since_rebal += 1
-        if bars_since_rebal < REBAL_FREQ and in_trade:
+        if bars_since_rebal < REBAL_FREQ and book.in_trade:
             continue
-
         bars_since_rebal = 0
 
-        # Determine allocation
         if spy_ret > agg_ret and spy_ret > 0:
             new_holding = "SPY"
         elif agg_ret > 0:
@@ -574,70 +508,27 @@ def run_dual_momentum(
         else:
             new_holding = ""  # cash
 
-        # Close existing if different
-        if in_trade and new_holding != holding:
-            exit_price = spy_close if holding == "SPY" else agg_close
-            gross_pnl = (exit_price - entry_price) * qty
-            slippage = SLIPPAGE_PER_SHARE * qty
-            equity += gross_pnl - slippage
-            trades.append(TrendTrade(
-                strategy="dual_momentum",
-                direction="long",
-                symbol=holding,
-                entry_date=entry_date,
-                exit_date=today,
-                entry_price=entry_price,
-                exit_price=exit_price,
-                qty=qty,
-                stop_loss=0,
-                exit_reason="rotation",
-                gross_pnl=gross_pnl,
-                slippage=slippage,
-            ))
-            in_trade = False
-
-        # Open new position
-        if not in_trade and new_holding:
-            price = spy_close if new_holding == "SPY" else agg_close
+        if new_holding != holding:
             atr_val = spy.loc[today, "atr"] if new_holding == "SPY" else 0.5  # rough AGG ATR
-            qty = atr_position_size(equity, atr_val, risk_pct * 3, 2.0, price)
-            # Dual momentum uses larger sizing since it's a slow rotator
-            qty = max(qty, int(equity * 0.9 / price))  # ~90% invested
-            if qty > 0:
-                entry_price = price
-                entry_date = today
-                holding = new_holding
-                in_trade = True
+            pending = (new_holding, atr_val)
 
-    if in_trade:
+    if book.in_trade:
         last_date = common[-1]
-        exit_price = spy.loc[last_date, "close"] if holding == "SPY" else agg.loc[last_date, "close"]
-        gross_pnl = (exit_price - entry_price) * qty
-        slippage = SLIPPAGE_PER_SHARE * qty
-        equity += gross_pnl - slippage
-        trades.append(TrendTrade(
-            strategy="dual_momentum", direction="long", symbol=holding,
-            entry_date=entry_date, exit_date=last_date,
-            entry_price=entry_price, exit_price=exit_price,
-            qty=qty, stop_loss=0, exit_reason="backtest_end",
-            gross_pnl=gross_pnl, slippage=slippage,
-        ))
-
-    return trades
+        book.close(last_date, frames[holding].loc[last_date, "close"], "backtest_end")
+    return TrendRun(book.trades, common[LOOKBACK])
 
 
 # ---------------------------------------------------------------------------
 # Strategy 5: TSMOM with volatility scaling
 # ---------------------------------------------------------------------------
 
-def run_tsmom(
-    df: pd.DataFrame, risk_pct: float
-) -> list[TrendTrade]:
+def run_tsmom(df: pd.DataFrame, risk_pct: float) -> TrendRun:
     """
     Time-Series Momentum (Moskowitz, Ooi, Pedersen 2012):
     - Signal: sign of 12-month excess return
     - Position size: target_vol / realized_vol (volatility scaling)
-    - Rebalance monthly
+    - Rebalance monthly (decision at the close, fills next open)
+    - Emergency stop 3xATR from entry (ATR as of the prior close), intrabar
     """
     LOOKBACK = 252
     VOL_WINDOW = 60
@@ -649,15 +540,10 @@ def run_tsmom(
     df["realized_vol"] = df["returns"].rolling(VOL_WINDOW).std() * np.sqrt(252)
     df["atr"] = compute_atr(df, 14)
 
-    trades: list[TrendTrade] = []
-    equity = STARTING_CASH
-    in_trade = False
-    direction = ""
-    entry_price = 0.0
-    qty = 0
-    entry_date = None
+    book = DailyBook("tsmom")
+    pend_flip = False          # close current position at next open
+    pend_entry = None          # (direction, qty)
     bars_since_rebal = 0
-
     warmup = max(LOOKBACK, VOL_WINDOW) + 5
 
     for i in range(warmup, len(df)):
@@ -665,95 +551,56 @@ def run_tsmom(
         close = row["close"]
         bars_since_rebal += 1
 
-        if bars_since_rebal < REBAL_FREQ and in_trade:
-            # Check for emergency stop (3× ATR adverse move)
-            if row["atr"] > 0:
-                adverse = (entry_price - close) if direction == "long" else (close - entry_price)
-                if adverse > 3 * row["atr"]:
-                    # Emergency exit
-                    gross_pnl = -adverse * qty
-                    slippage = SLIPPAGE_PER_SHARE * qty
-                    equity += gross_pnl - slippage
-                    trades.append(TrendTrade(
-                        strategy="tsmom", direction=direction, symbol="SPY",
-                        entry_date=entry_date, exit_date=row["date"],
-                        entry_price=entry_price, exit_price=close,
-                        qty=qty, stop_loss=0, exit_reason="emergency_stop",
-                        gross_pnl=gross_pnl, slippage=slippage,
-                    ))
-                    in_trade = False
+        # 1) fills at today's open
+        if book.in_trade and pend_flip:
+            book.close(row["date"], row["open"], "signal_flip")
+        pend_flip = False
+        if not book.in_trade and pend_entry:
+            direction, qty = pend_entry
+            book.open(direction, "SPY", row["date"], row["open"], qty)
+            atr_prev = df.iloc[i - 1]["atr"]
+            if atr_prev > 0:
+                book.pos["stop"] = (row["open"] - 3 * atr_prev if direction == "long"
+                                    else row["open"] + 3 * atr_prev)
+        pend_entry = None
+
+        # 2) intrabar emergency stop; original skipped the rest of that day
+        if book.in_trade and book.check_stop(row, "emergency_stop"):
             continue
 
+        # 3) monthly rebalance decision at the close
+        if bars_since_rebal < REBAL_FREQ and book.in_trade:
+            continue
         bars_since_rebal = 0
 
-        # 12-month return
         past_close = df.iloc[i - LOOKBACK]["close"]
         mom_return = (close / past_close) - 1
         realized_vol = row["realized_vol"]
-
-        # Target direction
         new_dir = "long" if mom_return > 0 else "short"
 
-        # Close if direction changed or going to cash
-        if in_trade and new_dir != direction:
-            if direction == "long":
-                gross_pnl = (close - entry_price) * qty
-            else:
-                gross_pnl = (entry_price - close) * qty
-            slippage = SLIPPAGE_PER_SHARE * qty
-            equity += gross_pnl - slippage
-            trades.append(TrendTrade(
-                strategy="tsmom", direction=direction, symbol="SPY",
-                entry_date=entry_date, exit_date=row["date"],
-                entry_price=entry_price, exit_price=close,
-                qty=qty, stop_loss=0, exit_reason="signal_flip",
-                gross_pnl=gross_pnl, slippage=slippage,
-            ))
-            in_trade = False
-
-        # Open or maintain position
-        if not in_trade and realized_vol > 0:
-            # Volatility-scaled position
+        if book.in_trade and new_dir != book.pos["direction"]:
+            pend_flip = True
+        if (not book.in_trade or pend_flip) and realized_vol > 0:
             vol_scale = min(TARGET_VOL / realized_vol, 2.0)  # cap leverage at 2x
-            target_exposure = equity * vol_scale
-            qty = max(int(target_exposure / close), 1)
-            entry_price = close
-            direction = new_dir
-            entry_date = row["date"]
-            in_trade = True
+            qty = max(int(book.equity * vol_scale / close), 1)
+            pend_entry = (new_dir, qty)
 
-    if in_trade:
+    if book.in_trade:
         last = df.iloc[-1]
-        close = last["close"]
-        if direction == "long":
-            gross_pnl = (close - entry_price) * qty
-        else:
-            gross_pnl = (entry_price - close) * qty
-        slippage = SLIPPAGE_PER_SHARE * qty
-        equity += gross_pnl - slippage
-        trades.append(TrendTrade(
-            strategy="tsmom", direction=direction, symbol="SPY",
-            entry_date=entry_date, exit_date=last["date"],
-            entry_price=entry_price, exit_price=close,
-            qty=qty, stop_loss=0, exit_reason="backtest_end",
-            gross_pnl=gross_pnl, slippage=slippage,
-        ))
-
-    return trades
+        book.close(last["date"], last["close"], "backtest_end")
+    return TrendRun(book.trades, df.iloc[warmup]["date"])
 
 
 # ---------------------------------------------------------------------------
 # Strategy 6: Composite Regime (combines all signal types)
 # ---------------------------------------------------------------------------
 
-def run_composite_regime(
-    df: pd.DataFrame, risk_pct: float
-) -> list[TrendTrade]:
+def run_composite_regime(df: pd.DataFrame, risk_pct: float) -> TrendRun:
     """
     Composite trend score combining MA, MACD, RSI momentum, and Donchian.
     Only trades when ADX > 25 (trending regime).
     Score ranges from -4 to +4; trades when |score| >= 2.
-    ATR trailing stop for exits.
+    ATR trailing stop (intrabar) and ADX<20 regime exit (next open).
     """
     ATR_MULT = 2.5
 
@@ -784,78 +631,48 @@ def run_composite_regime(
     rs = avg_gain / avg_loss
     df["rsi"] = 100 - 100 / (1 + rs)
 
-    trades: list[TrendTrade] = []
-    equity = STARTING_CASH
-    in_trade = False
-    direction = ""
-    entry_price = 0.0
-    qty = 0
-    stop = 0.0
-    highest_since_entry = 0.0
-    lowest_since_entry = 0.0
-    entry_date = None
-
+    book = DailyBook("composite_regime")
+    stop = extreme = 0.0
+    pend_entry = None       # (direction, qty, stop)
+    pend_exit = None
     warmup = 215
 
     for i in range(warmup, len(df)):
         row = df.iloc[i]
-        close = row["close"]
-        atr = row["atr"]
+        close, atr = row["close"], row["atr"]
+        acted = False
 
-        if in_trade:
-            if direction == "long":
-                highest_since_entry = max(highest_since_entry, close)
-                trailing_stop = highest_since_entry - ATR_MULT * atr
-                stop = max(stop, trailing_stop)
+        if book.in_trade and pend_exit:
+            book.close(row["date"], row["open"], pend_exit)
+            acted = True
+        pend_exit = None
+        if not book.in_trade and pend_entry:
+            direction, qty, stop = pend_entry
+            book.open(direction, "SPY", row["date"], row["open"], qty, stop)
+            extreme = df.iloc[i - 1]["close"]
+        pend_entry = None
+
+        if book.in_trade and book.check_stop(row, "trailing_stop"):
+            acted = True
+
+        if book.in_trade:
+            if book.pos["direction"] == "long":
+                extreme = max(extreme, close)
+                stop = max(stop, extreme - ATR_MULT * atr)
             else:
-                lowest_since_entry = min(lowest_since_entry, close)
-                trailing_stop = lowest_since_entry + ATR_MULT * atr
-                stop = min(stop, trailing_stop)
-
-            exit_reason = None
-            if direction == "long" and close <= stop:
-                exit_reason = "trailing_stop"
-            elif direction == "short" and close >= stop:
-                exit_reason = "trailing_stop"
-            # ADX dropping below 20 = regime change
-            elif row["adx"] < 20:
-                exit_reason = "regime_exit"
-
-            if exit_reason:
-                if direction == "long":
-                    gross_pnl = (close - entry_price) * qty
-                else:
-                    gross_pnl = (entry_price - close) * qty
-                slippage = SLIPPAGE_PER_SHARE * qty
-                equity += gross_pnl - slippage
-                trades.append(TrendTrade(
-                    strategy="composite_regime",
-                    direction=direction,
-                    symbol="SPY",
-                    entry_date=entry_date,
-                    exit_date=row["date"],
-                    entry_price=entry_price,
-                    exit_price=close,
-                    qty=qty,
-                    stop_loss=stop,
-                    exit_reason=exit_reason,
-                    gross_pnl=gross_pnl,
-                    slippage=slippage,
-                ))
-                in_trade = False
-        else:
+                extreme = min(extreme, close)
+                stop = min(stop, extreme + ATR_MULT * atr)
+            book.pos["stop"] = stop
+            if row["adx"] < 20:   # regime change
+                pend_exit = "regime_exit"
+        elif not acted:
             if row["adx"] <= 25 or atr <= 0:
                 continue
 
-            # Composite score
             score = 0
-            # 1. MA crossover
             score += 1 if row["sma_fast"] > row["sma_slow"] else -1
-            # 2. MACD above/below signal
             score += 1 if row["macd"] > row["macd_signal"] else -1
-            # 3. RSI momentum
             score += 1 if row["rsi"] > 50 else -1
-            # 4. Donchian breakout
             if pd.notna(row["don_upper"]) and close > row["don_upper"]:
                 score += 1
             elif pd.notna(row["don_lower"]) and close < row["don_lower"]:
@@ -863,64 +680,15 @@ def run_composite_regime(
 
             if abs(score) >= 2:
                 direction = "long" if score > 0 else "short"
-                qty = atr_position_size(equity, atr, risk_pct, ATR_MULT, close)
+                qty = atr_position_size(book.equity, atr, risk_pct, ATR_MULT, close)
                 if qty > 0:
-                    entry_price = close
-                    stop = (close - ATR_MULT * atr) if direction == "long" else (close + ATR_MULT * atr)
-                    highest_since_entry = close
-                    lowest_since_entry = close
-                    entry_date = row["date"]
-                    in_trade = True
+                    st = (close - ATR_MULT * atr) if direction == "long" else (close + ATR_MULT * atr)
+                    pend_entry = (direction, qty, st)
 
-    if in_trade:
+    if book.in_trade:
         last = df.iloc[-1]
-        close = last["close"]
-        if direction == "long":
-            gross_pnl = (close - entry_price) * qty
-        else:
-            gross_pnl = (entry_price - close) * qty
-        slippage = SLIPPAGE_PER_SHARE * qty
-        equity += gross_pnl - slippage
-        trades.append(TrendTrade(
-            strategy="composite_regime", direction=direction, symbol="SPY",
-            entry_date=entry_date, exit_date=last["date"],
-            entry_price=entry_price, exit_price=close,
-            qty=qty, stop_loss=stop, exit_reason="backtest_end",
-            gross_pnl=gross_pnl, slippage=slippage,
-        ))
-
-    return trades
-
-
-# ---------------------------------------------------------------------------
-# Buy & Hold benchmark
-# ---------------------------------------------------------------------------
-
-def run_buy_and_hold(df: pd.DataFrame) -> list[TrendTrade]:
-    """Simple buy-and-hold benchmark from first tradable day."""
-    warmup = 252  # align start with TSMOM
-    if len(df) <= warmup:
-        return []
-
-    entry = df.iloc[warmup]
-    exit_ = df.iloc[-1]
-    qty = int(STARTING_CASH / entry["close"])
-    gross_pnl = (exit_["close"] - entry["close"]) * qty
-
-    return [TrendTrade(
-        strategy="buy_and_hold",
-        direction="long",
-        symbol="SPY",
-        entry_date=entry["date"],
-        exit_date=exit_["date"],
-        entry_price=entry["close"],
-        exit_price=exit_["close"],
-        qty=qty,
-        stop_loss=0,
-        exit_reason="backtest_end",
-        gross_pnl=gross_pnl,
-        slippage=SLIPPAGE_PER_SHARE * qty,
-    )]
+        book.close(last["date"], last["close"], "backtest_end")
+    return TrendRun(book.trades, df.iloc[warmup]["date"])
 
 
 # ---------------------------------------------------------------------------
@@ -928,116 +696,52 @@ def run_buy_and_hold(df: pd.DataFrame) -> list[TrendTrade]:
 # ---------------------------------------------------------------------------
 
 def print_results(
-    all_trades: dict[str, list[TrendTrade]],
-    spy_df: pd.DataFrame,
+    runs: dict[str, TrendRun],
+    data: dict[str, pd.DataFrame],
     days: int,
     risk_pct: float,
 ) -> None:
-    strat_order = [
-        "ma_crossover_adx",
-        "macd_zero_line",
-        "donchian_breakout",
-        "dual_momentum",
-        "tsmom",
-        "composite_regime",
-        "buy_and_hold",
-    ]
+    spy = data["SPY"]
+    dates = [to_date(d) for d in spy["date"]]
+    opens = {to_date(r["date"]): float(r["open"]) for _, r in spy.iterrows()}
+    closes_by_symbol = {
+        sym: {to_date(r["date"]): float(r["close"]) for _, r in df.iterrows()}
+        for sym, df in data.items()
+    }
 
-    print(f"\n{'=' * 72}")
-    print(f"  TREND-FOLLOWING BACKTEST — {days} calendar days — risk/trade={risk_pct:.1%}")
-    print(f"  Starting cash: ${STARTING_CASH:,.0f}")
-    print(f"{'=' * 72}\n")
+    print(f"\n{'=' * 118}")
+    print(f"  TREND-FOLLOWING BACKTEST - {days} calendar days - risk/trade={risk_pct:.1%}  "
+          f"({dates[0]} -> {dates[-1]})")
+    print(f"  Starting cash: ${STARTING_CASH:,.0f}   benchmark: buy & hold SPY over each strategy's own active window")
+    print(f"{'=' * 118}\n")
 
-    for strat in strat_order:
-        trades = all_trades.get(strat, [])
-        if not trades:
-            print(f"  {strat:22s}  no trades\n")
+    for strat, run in runs.items():
+        if run.start_date is None:
+            print(f"  {strat:20s}  skipped\n")
             continue
-
-        wins = [t for t in trades if t.net_pnl > 0]
-        losses = [t for t in trades if t.net_pnl <= 0]
-        net_pnl = sum(t.net_pnl for t in trades)
-        avg_win = sum(t.net_pnl for t in wins) / len(wins) if wins else 0
-        avg_loss = sum(t.net_pnl for t in losses) / len(losses) if losses else 0
-        win_rate = len(wins) / len(trades) * 100
-
-        # Equity curve for drawdown and Sharpe
-        equity_curve = [STARTING_CASH]
-        for t in sorted(trades, key=lambda t: t.exit_date):
-            equity_curve.append(equity_curve[-1] + t.net_pnl)
-
-        peak = STARTING_CASH
-        max_dd = 0.0
-        for eq in equity_curve:
-            peak = max(peak, eq)
-            dd = (peak - eq) / peak * 100
-            max_dd = max(max_dd, dd)
-
-        final_equity = equity_curve[-1]
-        total_return = (final_equity - STARTING_CASH) / STARTING_CASH * 100
-
-        # Approximate Sharpe (assume daily returns from trade P&Ls)
-        if len(trades) > 1:
-            pnls = [t.net_pnl for t in sorted(trades, key=lambda t: t.exit_date)]
-            mean_pnl = np.mean(pnls)
-            std_pnl = np.std(pnls)
-            # Annualize: assume ~20 trades/year for daily strategies
-            trades_per_year = len(trades) / (days / 365)
-            sharpe = (mean_pnl / std_pnl * np.sqrt(trades_per_year)) if std_pnl > 0 else 0
-        else:
-            sharpe = 0
-
-        # Hold time stats
-        hold_days = []
-        for t in trades:
-            if hasattr(t.entry_date, 'date'):
-                d = (t.exit_date - t.entry_date).days
-            else:
-                d = 0
-            hold_days.append(max(d, 0))
-        avg_hold = np.mean(hold_days) if hold_days else 0
-
-        # Profit factor
-        gross_wins = sum(t.net_pnl for t in wins) if wins else 0
-        gross_losses = abs(sum(t.net_pnl for t in losses)) if losses else 0
-        profit_factor = gross_wins / gross_losses if gross_losses > 0 else float("inf")
-
-        # Exit reasons
+        lo = dates.index(to_date(run.start_date))
+        m = compute_metrics(run.trades, dates, closes_by_symbol, STARTING_CASH, lo, None)
+        bench = buy_and_hold_metrics(dates, opens, closes_by_symbol["SPY"], STARTING_CASH, lo, None)
+        print(metrics_line(strat, m, bench))
         reasons: dict[str, int] = {}
-        for t in trades:
+        for t in run.trades:
             reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
-        reason_str = "  ".join(f"{r}={n}" for r, n in sorted(reasons.items()))
-
-        print(f"  {strat}")
-        print(f"    Trades       : {len(trades)}  ({len(wins)}W / {len(losses)}L)  win_rate={win_rate:.0f}%")
-        print(f"    Net P&L      : ${net_pnl:+,.2f}  return={total_return:+.2f}%")
-        print(f"    Avg win/loss : ${avg_win:+,.2f} / ${avg_loss:+,.2f}  profit_factor={profit_factor:.2f}")
-        print(f"    Max drawdown : -{max_dd:.2f}%")
-        print(f"    Sharpe (ann) : {sharpe:.2f}")
-        print(f"    Avg hold     : {avg_hold:.0f} days")
-        print(f"    Exits        : {reason_str}")
+        print(f"  {'':20s} window {dates[lo]} -> {dates[-1]} ({m.n_days} days)  "
+              f"buy&hold SPY: ret={bench.return_pct:+.2f}%  Sharpe={bench.sharpe:.2f}  maxDD=-{bench.max_dd_pct:.2f}%")
+        print(f"  {'':20s} exits: " + "  ".join(f"{r}={n}" for r, n in sorted(reasons.items())))
         print()
 
-    print(f"{'─' * 72}")
-
-    # Trade log
-    all_flat = []
-    for trades in all_trades.values():
-        all_flat.extend(trades)
-    all_flat.sort(key=lambda t: t.entry_date)
-
-    print(f"\n  Trade log ({len(all_flat)} trades):")
-    print(f"  {'entry':12s}  {'exit':12s}  {'strategy':22s}  {'dir':5s}  {'sym':4s}  {'entry$':>8s}  {'exit$':>8s}  {'qty':>5s}  {'net_pnl':>10s}  reason")
-    print(f"  {'-' * 110}")
+    all_flat = [t for r in runs.values() for t in r.trades]
+    all_flat.sort(key=lambda t: t.entry_time)
+    print(f"  Trade log ({len(all_flat)} trades):")
+    print(f"  {'entry':12s}  {'exit':12s}  {'strategy':20s}  {'dir':5s}  {'sym':4s}  {'entry$':>8s}  {'exit$':>8s}  {'qty':>5s}  {'net_pnl':>10s}  reason")
+    print(f"  {'-' * 112}")
     for t in all_flat:
-        entry_str = t.entry_date.strftime("%Y-%m-%d") if hasattr(t.entry_date, "strftime") else str(t.entry_date)[:10]
-        exit_str = t.exit_date.strftime("%Y-%m-%d") if hasattr(t.exit_date, "strftime") else str(t.exit_date)[:10]
         print(
-            f"  {entry_str:12s}  {exit_str:12s}  {t.strategy:22s}  {t.direction:5s}  "
+            f"  {str(to_date(t.entry_time)):12s}  {str(to_date(t.exit_time)):12s}  {t.strategy:20s}  {t.direction:5s}  "
             f"{t.symbol:4s}  {t.entry_price:8.2f}  {t.exit_price:8.2f}  "
-            f"{t.qty:5d}  {t.net_pnl:>+10.2f}  {t.exit_reason}"
+            f"{t.qty:5.0f}  {t.net_pnl:>+10.2f}  {t.exit_reason}"
         )
-
     print()
 
 
@@ -1053,7 +757,6 @@ if __name__ == "__main__":
                         help="Risk per trade as fraction of equity (default 0.01 = 1%%)")
     args = parser.parse_args()
 
-    # Fetch data: SPY + AGG (for dual momentum)
     data = fetch_daily_bars(["SPY", "AGG"], args.days)
 
     spy = data.get("SPY")
@@ -1061,31 +764,18 @@ if __name__ == "__main__":
         print("Insufficient SPY data. Check your Alpaca credentials.")
         sys.exit(1)
 
-    print(f"SPY: {len(spy)} bars, date range: {spy.iloc[0]['date'].date()} → {spy.iloc[-1]['date'].date()}")
-    print(f"Running all trend-following strategies ...\n")
+    print(f"SPY: {len(spy)} bars, date range: {spy.iloc[0]['date'].date()} -> {spy.iloc[-1]['date'].date()}")
+    print("Running all trend-following strategies ...\n")
 
-    all_trades: dict[str, list[TrendTrade]] = {}
+    runs: dict[str, TrendRun] = {
+        "ma_crossover_adx": run_ma_crossover_adx(spy, args.risk),
+        "macd_zero_line": run_macd_zero_line(spy, args.risk),
+        "donchian_breakout": run_donchian_breakout(spy, args.risk),
+        "dual_momentum": run_dual_momentum(data, args.risk),
+        "tsmom": run_tsmom(spy, args.risk),
+        "composite_regime": run_composite_regime(spy, args.risk),
+    }
+    for name, r in runs.items():
+        print(f"  {name:18s}: {len(r.trades)} trades")
 
-    # Run each strategy
-    all_trades["ma_crossover_adx"] = run_ma_crossover_adx(spy, args.risk)
-    print(f"  ma_crossover_adx : {len(all_trades['ma_crossover_adx'])} trades")
-
-    all_trades["macd_zero_line"] = run_macd_zero_line(spy, args.risk)
-    print(f"  macd_zero_line   : {len(all_trades['macd_zero_line'])} trades")
-
-    all_trades["donchian_breakout"] = run_donchian_breakout(spy, args.risk)
-    print(f"  donchian_breakout: {len(all_trades['donchian_breakout'])} trades")
-
-    all_trades["dual_momentum"] = run_dual_momentum(data, args.risk)
-    print(f"  dual_momentum    : {len(all_trades['dual_momentum'])} trades")
-
-    all_trades["tsmom"] = run_tsmom(spy, args.risk)
-    print(f"  tsmom            : {len(all_trades['tsmom'])} trades")
-
-    all_trades["composite_regime"] = run_composite_regime(spy, args.risk)
-    print(f"  composite_regime : {len(all_trades['composite_regime'])} trades")
-
-    all_trades["buy_and_hold"] = run_buy_and_hold(spy)
-    print(f"  buy_and_hold     : {len(all_trades['buy_and_hold'])} trades (benchmark)")
-
-    print_results(all_trades, spy, args.days, args.risk)
+    print_results(runs, data, args.days, args.risk)

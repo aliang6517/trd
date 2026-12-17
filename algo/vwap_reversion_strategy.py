@@ -74,7 +74,7 @@ class VWAPReversionStrategy:
             return None
 
         et_time = bar.timestamp.astimezone(ET)
-        session = bar.timestamp.date()
+        session = bar.timestamp.astimezone(ET).date()
         is_regular = (et_time.hour, et_time.minute) >= (9, 30)
 
         # Session rollover

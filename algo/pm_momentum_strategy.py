@@ -62,7 +62,7 @@ class PMmomentumStrategy:
         if bar is None:
             return None
 
-        session = bar.timestamp.date()
+        session = bar.timestamp.astimezone(ET).date()
         et_time = bar.timestamp.astimezone(ET)
 
         # Session rollover

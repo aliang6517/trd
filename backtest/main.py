@@ -6,17 +6,25 @@ Usage:
     python -m backtest.main --days 365 --pos 1.0          # 1 year, 100% position
     python -m backtest.main --days 365 --symbols SPY,TSLA # multi-symbol
 
-Assumptions:
-  - Fill at bar close (slightly optimistic vs real execution)
-  - $0.01/share slippage per leg (round-trip = $0.02/share)
-  - Starting cash: $100,000
-  - Each strategy+symbol combo has independent position state
-  - Open positions force-closed at last bar of each session
+Assumptions (see backtest/fills.py and backtest/engine.py):
+  - A signal from bar t's close fills at bar t+1's OPEN, never the same bar.
+    Oversold Bounce (decides 15:50 ET) is modelled as market-on-close: it
+    fills at the session close plus an extra MOC slippage penalty.
+  - Stops/targets checked intrabar with high/low (gap-through fills at the
+    open; stop beats target when both touch).
+  - Costs: $0.01/share/side slippage, $0 commission, FINRA TAF, SEC fee,
+    0.3%/yr short borrow (single CostModel in backtest/fills.py).
+  - Starting cash: $100,000.  Sizing = fraction of available equity at the
+    fill (realised equity minus open notional); not capped at 100%.
+  - Intraday-only strategies are flattened at the session's last-bar close.
+  - Reported both combined (shared capital) and per strategy STANDALONE
+    (own capital, one position per symbol at a time).
+  - Sharpe from a daily equity series incl. flat days, sqrt(252); every report
+    includes buy-and-hold of the first symbol over the same window.
 """
 import argparse
 import logging
 import sys
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -34,50 +42,13 @@ from algo.oversold_bounce_strategy import OversoldBounceStrategy
 from algo.pm_momentum_strategy import PMmomentumStrategy
 from algo.vwap_reversion_strategy import VWAPReversionStrategy
 from algo.vwap_trend_strategy import VWAPTrendStrategy
+from backtest.engine import group_sessions, run_intraday, session_series
+from backtest.fills import (STARTING_CASH, Trade, buy_and_hold_metrics,
+                            compute_metrics, metrics_line, print_benchmark)
 from config import config
-from core.models import Bar, OpenPosition
+from core.models import Bar
 
 ET = pytz.timezone("America/New_York")
-SLIPPAGE_PER_SHARE = 0.01
-STARTING_CASH = 100_000.0
-
-
-# ---------------------------------------------------------------------------
-# Data structures
-# ---------------------------------------------------------------------------
-
-@dataclass
-class BacktestTrade:
-    strategy: str
-    direction: str
-    symbol: str
-    entry_time: datetime
-    exit_time: datetime
-    entry_price: float
-    exit_price: float
-    qty: int
-    strength: float
-    exit_reason: str
-    gross_pnl: float
-    slippage: float
-
-    @property
-    def net_pnl(self) -> float:
-        return self.gross_pnl - self.slippage
-
-
-@dataclass
-class StrategyState:
-    """Tracks open position for a single strategy."""
-    open: bool = False
-    direction: str = ""
-    entry_price: float = 0.0
-    qty: float = 0
-    strength: float = 0.0
-    stop_loss: float = 0.0
-    take_profit: float = 0.0
-    entry_time: datetime = field(default_factory=datetime.utcnow)
-    trade_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +63,7 @@ def fetch_bars(days: int, symbols: list[str] = None) -> list[Bar]:
         api_key=config.ALPACA_API_KEY,
         secret_key=config.ALPACA_API_SECRET,
     )
-    end = datetime.now(timezone.utc)
+    end = datetime.now(timezone.utc) - timedelta(minutes=20)  # free SIP excludes last 15 min
     start = end - timedelta(days=days)
 
     print(f"Fetching {','.join(symbols)} 1-min bars from {start.date()} to {end.date()} ...")
@@ -101,7 +72,7 @@ def fetch_bars(days: int, symbols: list[str] = None) -> list[Bar]:
         timeframe=TimeFrame.Minute,
         start=start,
         end=end,
-        feed=DataFeed.IEX,
+        feed=DataFeed.SIP,
     )
     bar_set = client.get_stock_bars(request)
 
@@ -133,13 +104,17 @@ def fetch_bars(days: int, symbols: list[str] = None) -> list[Bar]:
     return bars
 
 
-def fetch_daily_closes(days: int, symbol: str = "SPY") -> list[float]:
-    """Fetch daily closes for the 200-day MA warmup in swing strategies."""
+def fetch_daily_closes(days: int, symbol: str = "SPY", end: datetime | None = None) -> list[float]:
+    """
+    Fetch daily closes for the 200-day MA warmup in swing strategies.  `end`
+    should be the first backtest bar so the warmup never overlaps the replay
+    window (otherwise those closes would be double-counted: look-ahead).
+    """
     client = StockHistoricalDataClient(
         api_key=config.ALPACA_API_KEY,
         secret_key=config.ALPACA_API_SECRET,
     )
-    end = datetime.now(timezone.utc)
+    end = end or datetime.now(timezone.utc) - timedelta(minutes=20)  # free SIP excludes last 15 min
     start = end - timedelta(days=days)
 
     print(f"Fetching {symbol} daily bars ({days} days) for swing strategy warmup ...")
@@ -148,7 +123,7 @@ def fetch_daily_closes(days: int, symbol: str = "SPY") -> list[float]:
         timeframe=TimeFrame.Day,
         start=start,
         end=end,
-        feed=DataFeed.IEX,
+        feed=DataFeed.SIP,
     )
     bar_set = client.get_stock_bars(request)
 
@@ -163,7 +138,12 @@ def fetch_daily_closes(days: int, symbol: str = "SPY") -> list[float]:
     return closes
 
 
-def _make_strategies(symbol: str, daily_closes: list[float] | None = None) -> list:
+STRATEGY_NAMES = ["gap_fill", "orb", "momentum", "midday_reversal", "vwap_reversion",
+                  "vwap_trend", "pm_momentum", "oversold_bounce"]
+
+
+def _make_strategies(symbol: str, daily_closes: list[float] | None = None,
+                     only: str | None = None) -> list:
     """Create a fresh set of strategy instances targeting a specific symbol."""
     strategies = [
         GapFillStrategy(),
@@ -178,230 +158,89 @@ def _make_strategies(symbol: str, daily_closes: list[float] | None = None) -> li
     # Override the SYMBOL attribute so each strategy processes the right ticker
     for s in strategies:
         s.SYMBOL = symbol
+    if only is not None:
+        strategies = [s for s in strategies if s.name == only]
     return strategies
 
 
 # ---------------------------------------------------------------------------
-# Core backtest loop
+# Core backtest
 # ---------------------------------------------------------------------------
 
-def run_backtest(bars: list[Bar], position_pct: float, symbols: list[str] = None) -> list[BacktestTrade]:
-    if symbols is None:
-        symbols = ["SPY"]
+def make_sizer(position_pct: float):
+    """Signal -> share count from available equity (no cap at 100%, as before)."""
+    def sizer(signal, ref_price: float, equity: float) -> float:
+        override_pct = signal.metadata.get("position_pct")
+        pct = override_pct if override_pct is not None else position_pct * max(signal.strength, 0.5)
+        raw_qty = equity * pct / ref_price
+        if signal.direction == "short":
+            return float(max(int(raw_qty), 1))     # shorts: whole shares only
+        return max(round(raw_qty, 2), 0.01)
+    return sizer
 
-    # Fetch daily closes for swing strategy warmup (200-day MA)
-    daily_closes_by_symbol: dict[str, list[float]] = {}
-    for symbol in symbols:
-        daily_closes_by_symbol[symbol] = fetch_daily_closes(400, symbol)
 
-    # Create independent strategy instances and state per symbol
-    strategies_by_symbol: dict[str, list] = {}
-    states: dict[str, StrategyState] = {}
-    for symbol in symbols:
-        strats = _make_strategies(symbol, daily_closes=daily_closes_by_symbol.get(symbol))
-        strategies_by_symbol[symbol] = strats
-        for s in strats:
-            state_key = f"{s.name}:{symbol}"
-            states[state_key] = StrategyState()
-
-    cash = STARTING_CASH
-    trades: list[BacktestTrade] = []
-
-    # Group bars by (symbol, session_date)
-    sessions: dict[tuple[str, any], list[Bar]] = {}
-    for bar in bars:
-        d = bar.timestamp.astimezone(ET).date()
-        sessions.setdefault((bar.symbol, d), []).append(bar)
-
-    # Get all unique session dates
-    all_dates = sorted({d for (_, d) in sessions.keys()})
-    last_date = all_dates[-1]
-
-    for session_date in all_dates:
-        is_last_session = (session_date == last_date)
-
-        for symbol in symbols:
-            session_bars = sessions.get((symbol, session_date), [])
-            if not session_bars:
-                continue
-            session_bars.sort(key=lambda b: b.timestamp)
-            strats = strategies_by_symbol[symbol]
-
-            for i, bar in enumerate(session_bars):
-                bars_by_symbol = {symbol: bar}
-                is_last_bar = (i == len(session_bars) - 1)
-
-                for strategy in strats:
-                    state_key = f"{strategy.name}:{symbol}"
-                    st = states[state_key]
-
-                    # --- Exit check ---
-                    if st.open:
-                        exit_reason = None
-
-                        if is_last_bar and (not getattr(strategy, "allow_overnight", False) or is_last_session):
-                            exit_reason = "session_end"
-                        else:
-                            pos = OpenPosition(
-                                symbol=symbol,
-                                direction=st.direction,
-                                qty=Decimal(st.qty),
-                                entry_price=Decimal(str(st.entry_price)),
-                                stop_loss=Decimal(str(st.stop_loss)),
-                                take_profit=Decimal(str(st.take_profit)),
-                                opened_at=st.entry_time,
-                                strategy=strategy.name,
-                                trade_id=st.trade_id,
-                            )
-                            exit_reason = strategy.check_exit(bars_by_symbol, pos)
-
-                        if exit_reason:
-                            exit_price = float(bar.close)
-                            qty = st.qty
-
-                            if st.direction == "long":
-                                gross_pnl = (exit_price - st.entry_price) * qty
-                                cash += exit_price * qty
-                            else:
-                                gross_pnl = (st.entry_price - exit_price) * qty
-                            slippage = SLIPPAGE_PER_SHARE * qty * 2
-                            cash -= slippage
-
-                            trades.append(BacktestTrade(
-                                strategy=strategy.name,
-                                direction=st.direction,
-                                symbol=symbol,
-                                entry_time=st.entry_time,
-                                exit_time=bar.timestamp,
-                                entry_price=st.entry_price,
-                                exit_price=exit_price,
-                                qty=qty,
-                                strength=st.strength,
-                                exit_reason=exit_reason,
-                                gross_pnl=gross_pnl,
-                                slippage=slippage,
-                            ))
-                            st.open = False
-
-                    # --- Entry check ---
-                    if not st.open and not is_last_bar:
-                        signal = strategy.on_bars(bars_by_symbol, open_position=None)
-                        if signal is None:
-                            continue
-
-                        entry_price = float(bar.close)
-                        override_pct = signal.metadata.get("position_pct")
-                        if override_pct is not None:
-                            effective_pct = override_pct
-                        else:
-                            effective_pct = position_pct * max(signal.strength, 0.5)
-                        trade_cash = cash * effective_pct
-                        raw_qty = trade_cash / entry_price
-                        if signal.direction == "short":
-                            qty = max(int(raw_qty), 1)
-                        else:
-                            qty = max(round(raw_qty, 2), 0.01)
-
-                        if signal.direction == "long":
-                            cash -= entry_price * qty
-
-                        st.open = True
-                        st.direction = signal.direction
-                        st.entry_price = entry_price
-                        st.qty = qty
-                        st.strength = signal.strength
-                        st.stop_loss = float(signal.stop_loss)
-                        st.take_profit = float(signal.take_profit)
-                        st.entry_time = bar.timestamp
-                        st.trade_id = str(bar.timestamp.timestamp())
-
-    return trades
+def run_backtest(sessions, position_pct: float, symbols: list[str],
+                 daily_closes_by_symbol: dict[str, list[float]],
+                 only: str | None = None) -> list[Trade]:
+    """Combined run (only=None, shared capital) or one strategy standalone."""
+    strategies_by_symbol = {
+        sym: _make_strategies(sym, daily_closes=daily_closes_by_symbol.get(sym), only=only)
+        for sym in symbols
+    }
+    return run_intraday(sessions, strategies_by_symbol, make_sizer(position_pct), STARTING_CASH)
 
 
 # ---------------------------------------------------------------------------
 # Results
 # ---------------------------------------------------------------------------
 
-def print_results(trades: list[BacktestTrade], days: int, position_pct: float, symbols: list[str] = None) -> None:
-    if not trades:
-        print("No trades executed.")
-        return
+def print_results(sessions, combined: list[Trade], standalone: dict[str, list[Trade]],
+                  days: int, position_pct: float, symbols: list[str]) -> None:
+    dates, opens, closes = session_series(sessions)
+    bench_sym = symbols[0]
+    bench = buy_and_hold_metrics(dates, opens[bench_sym], closes[bench_sym], STARTING_CASH)
 
-    if symbols is None:
-        symbols = ["SPY"]
+    print(f"{'=' * 110}")
+    print(f"  BACKTEST RESULTS - {days} days - {','.join(symbols)} 1-min - pos={position_pct:.0%} - "
+          f"{dates[0]} -> {dates[-1]} ({len(dates)} sessions)")
+    print(f"{'=' * 110}\n")
 
-    strategy_names = ["gap_fill", "orb", "momentum", "midday_reversal", "vwap_reversion", "vwap_trend", "pm_momentum", "oversold_bounce"]
+    print(f"  Benchmark: buy & hold {bench_sym}  return={bench.return_pct:+.2f}%  "
+          f"Sharpe={bench.sharpe:.2f}  maxDD=-{bench.max_dd_pct:.2f}%\n")
 
-    sym_str = ",".join(symbols)
-    print(f"{'=' * 72}")
-    print(f"  BACKTEST RESULTS — {days} days — {sym_str} 1-min — pos={position_pct:.0%}")
-    print(f"{'=' * 72}\n")
+    print("  Per strategy, STANDALONE (own $%s capital, one position at a time):" % f"{STARTING_CASH:,.0f}")
+    for name in STRATEGY_NAMES:
+        tr = standalone.get(name, [])
+        m = compute_metrics(tr, dates, closes, STARTING_CASH)
+        print(metrics_line(name, m, bench))
+    print()
 
-    total_net = 0.0
+    cm = compute_metrics(combined, dates, closes, STARTING_CASH)
+    print("  COMBINED (all strategies, shared capital):")
+    print(metrics_line("combined", cm, bench))
+    print(f"  Costs paid: slippage=${sum(t.slippage for t in combined):,.2f}  "
+          f"fees=${sum(t.fees for t in combined):,.2f}  borrow=${sum(t.borrow for t in combined):,.2f}")
+    print()
 
-    # Per-symbol breakdown
-    for symbol in symbols:
-        sym_trades = [t for t in trades if t.symbol == symbol]
-        if not sym_trades:
+    # Exit-reason mix per strategy (combined run)
+    for name in STRATEGY_NAMES:
+        st = [t for t in combined if t.strategy == name]
+        if not st:
             continue
+        reasons: dict[str, int] = {}
+        for t in st:
+            reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
+        print(f"    {name:18s} exits: " + "  ".join(f"{r}={n}" for r, n in sorted(reasons.items())))
 
-        sym_net = sum(t.net_pnl for t in sym_trades)
-        sym_wins = len([t for t in sym_trades if t.net_pnl > 0])
-        sym_wr = sym_wins / len(sym_trades) * 100 if sym_trades else 0
-
-        print(f"  ── {symbol} ({len(sym_trades)} trades, {sym_wr:.0f}% win rate, ${sym_net:+,.2f}) ──\n")
-
-        for strat in strategy_names:
-            strat_trades = [t for t in sym_trades if t.strategy == strat]
-            if not strat_trades:
-                continue
-
-            wins = [t for t in strat_trades if t.net_pnl > 0]
-            losses = [t for t in strat_trades if t.net_pnl <= 0]
-            net_pnl = sum(t.net_pnl for t in strat_trades)
-            avg_win = sum(t.net_pnl for t in wins) / len(wins) if wins else 0
-            avg_loss = sum(t.net_pnl for t in losses) / len(losses) if losses else 0
-            win_rate = len(wins) / len(strat_trades) * 100
-            total_net += net_pnl
-
-            reasons: dict[str, int] = {}
-            for t in strat_trades:
-                reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
-            reason_str = "  ".join(f"{r}={n}" for r, n in sorted(reasons.items()))
-
-            print(f"    {strat}")
-            print(f"      Trades  : {len(strat_trades)}  ({len(wins)}W / {len(losses)}L)  win_rate={win_rate:.0f}%")
-            print(f"      Net P&L : ${net_pnl:+.2f}  avg_win=${avg_win:+.2f}  avg_loss=${avg_loss:+.2f}")
-            print(f"      Exits   : {reason_str}")
-            print()
-
-    # Equity curve for drawdown
-    equity = STARTING_CASH
-    peak = STARTING_CASH
-    max_dd = 0.0
-    for t in sorted(trades, key=lambda t: t.exit_time):
-        equity += t.net_pnl
-        peak = max(peak, equity)
-        dd = (peak - equity) / peak * 100
-        max_dd = max(max_dd, dd)
-
-    print(f"{'─' * 72}")
-    print(f"  Total net P&L : ${total_net:+.2f}  ({len(trades)} trades)")
-    print(f"  Final cash    : ${STARTING_CASH + total_net:,.2f}")
-    print(f"  Return        : {total_net / STARTING_CASH * 100:+.2f}%")
-    print(f"  Max drawdown  : -{max_dd:.2f}%")
-    print(f"{'=' * 72}\n")
-
-    print("  Trade log:")
-    print(f"  {'date':10s}  {'sym':5s}  {'strat':18s}  {'dir':5s}  {'str':4s}  {'entry':>8s}  {'exit':>8s}  {'qty':>8s}  {'net_pnl':>9s}  reason")
-    print(f"  {'-' * 103}")
-    for t in sorted(trades, key=lambda t: t.entry_time):
-        et_entry = t.entry_time.astimezone(ET)
+    print("\n  Trade log (combined):")
+    print(f"  {'date':10s}  {'sym':5s}  {'strat':16s}  {'dir':5s}  {'entry':>8s}  {'exit':>8s}  "
+          f"{'qty':>8s}  {'net_pnl':>9s}  reason")
+    print(f"  {'-' * 100}")
+    for t in sorted(combined, key=lambda t: t.entry_time):
         print(
-            f"  {et_entry.strftime('%Y-%m-%d'):10s}  "
-            f"{t.symbol:5s}  {t.strategy:18s}  {t.direction:5s}  "
-            f"{t.strength:.2f}  "
-            f"{t.entry_price:8.4f}  {t.exit_price:8.4f}  "
+            f"  {t.entry_time.astimezone(ET).strftime('%Y-%m-%d'):10s}  "
+            f"{t.symbol:5s}  {t.strategy:16s}  {t.direction:5s}  "
+            f"{t.entry_price:8.2f}  {t.exit_price:8.2f}  "
             f"{t.qty:8.2f}  {t.net_pnl:>+9.2f}  {t.exit_reason}"
         )
 
@@ -413,7 +252,7 @@ def print_results(trades: list[BacktestTrade], days: int, position_pct: float, s
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Backtest intraday strategies")
     parser.add_argument("--days", type=int, default=60, help="Calendar days to backtest")
-    parser.add_argument("--pos", type=float, default=1.15, help="Max position size as fraction of cash; strength scales 50–100%% of this (default 1.15)")
+    parser.add_argument("--pos", type=float, default=float(config.POSITION_SIZE_PCT), help="Max position size as fraction of equity; strength scales 50-100%% of this (default: live POSITION_SIZE_PCT)")
     parser.add_argument("--symbols", type=str, default="SPY", help="Comma-separated symbols (default: SPY)")
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     args = parser.parse_args()
@@ -427,5 +266,11 @@ if __name__ == "__main__":
         print("No bars returned. Check your Alpaca credentials.")
         sys.exit(1)
 
-    trades = run_backtest(bars, args.pos, symbols)
-    print_results(trades, args.days, args.pos, symbols)
+    first_bar = bars[0].timestamp.astimezone(ET).replace(hour=0, minute=0, second=0, microsecond=0)
+    daily_closes_by_symbol = {sym: fetch_daily_closes(400, sym, end=first_bar) for sym in symbols}
+    sessions = group_sessions(bars)
+
+    combined = run_backtest(sessions, args.pos, symbols, daily_closes_by_symbol)
+    standalone = {name: run_backtest(sessions, args.pos, symbols, daily_closes_by_symbol, only=name)
+                  for name in STRATEGY_NAMES}
+    print_results(sessions, combined, standalone, args.days, args.pos, symbols)

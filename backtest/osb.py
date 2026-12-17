@@ -2,7 +2,7 @@
 Backtest & grid-search optimizer for the Oversold Bounce (OSB) strategy.
 
 Usage:
-    python -m backtest.osb                     # grid search, top 20 by Sharpe
+    python -m backtest.osb                     # grid search, IS/OOS report
     python -m backtest.osb --days 365          # custom lookback
     python -m backtest.osb --top 10            # show top N results
     python -m backtest.osb --debug             # enable DEBUG logging
@@ -10,15 +10,22 @@ Usage:
 Grid searches over:
   RSI_ENTRY, RSI_EXIT, MAX_HOLD_DAYS, RSI_PERIOD, MA_PERIOD
 
-Position sizing: 30% of $100K starting cash.
-Slippage: $0.01/share round trip.
+Validation: first 70% of sessions in-sample, last 30% out-of-sample; the combo
+is chosen on in-sample Sharpe only (>= 30 IS trades) and its OOS stats are
+printed beside the IS ones (backtest/grid.py).
+
+Position sizing: 30% of available equity, long only, no margin.
+Fills (backtest/engine.py, backtest/fills.py): OSB decides at 15:50 ET, so it is
+modelled as MARKET-ON-CLOSE: entries and strategy exits fill at that session's
+close plus slippage and an extra MOC penalty (assumption: the 15:50 decision
+beats the MOC cut-off and executes at the official close).  The 5% hard stop is
+checked intrabar with high/low (gap-through fills at the open).
+Costs: $0.01/share/side slippage, FINRA TAF, SEC fee (CostModel in fills.py).
 """
 import argparse
 import itertools
 import logging
-import math
 import sys
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -29,52 +36,14 @@ from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
 
 from algo.oversold_bounce_strategy import OversoldBounceStrategy
+from backtest.engine import group_sessions, run_intraday, session_series
+from backtest.fills import STARTING_CASH, Trade, compute_metrics, metrics_line
+from backtest.grid import evaluate_grid, print_grid_report
 from config import config
-from core.models import Bar, OpenPosition
+from core.models import Bar
 
 ET = pytz.timezone("America/New_York")
-SLIPPAGE_PER_SHARE = 0.01
-STARTING_CASH = 100_000.0
 POSITION_PCT = 0.30
-
-
-# ---------------------------------------------------------------------------
-# Data structures
-# ---------------------------------------------------------------------------
-
-@dataclass
-class BacktestTrade:
-    strategy: str
-    direction: str
-    symbol: str
-    entry_time: datetime
-    exit_time: datetime
-    entry_price: float
-    exit_price: float
-    qty: int
-    strength: float
-    exit_reason: str
-    gross_pnl: float
-    slippage: float
-
-    @property
-    def net_pnl(self) -> float:
-        return self.gross_pnl - self.slippage
-
-
-@dataclass
-class BacktestResult:
-    params: dict
-    trades: list
-    net_pnl: float
-    win_rate: float
-    num_trades: int
-    avg_win: float
-    avg_loss: float
-    max_drawdown_pct: float
-    sharpe: float
-    profit_factor: float
-    exit_reasons: dict
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +56,7 @@ def fetch_bars(days: int) -> list[Bar]:
         api_key=config.ALPACA_API_KEY,
         secret_key=config.ALPACA_API_SECRET,
     )
-    end = datetime.now(timezone.utc)
+    end = datetime.now(timezone.utc) - timedelta(minutes=20)  # free SIP excludes last 15 min
     start = end - timedelta(days=days)
 
     print(f"Fetching SPY 1-min bars from {start.date()} to {end.date()} ...")
@@ -96,7 +65,7 @@ def fetch_bars(days: int) -> list[Bar]:
         timeframe=TimeFrame.Minute,
         start=start,
         end=end,
-        feed=DataFeed.IEX,
+        feed=DataFeed.SIP,
     )
     bar_set = client.get_stock_bars(request)
     raw_bars = bar_set["SPY"]
@@ -123,13 +92,16 @@ def fetch_bars(days: int) -> list[Bar]:
     return bars
 
 
-def fetch_daily_closes(days: int) -> list[float]:
-    """Fetch SPY daily closes for MA warmup."""
+def fetch_daily_closes(days: int, end: datetime | None = None) -> list[float]:
+    """
+    Fetch SPY daily closes for MA warmup.  `end` = first replay bar so warmup
+    closes never overlap the replay window (no double counting / look-ahead).
+    """
     client = StockHistoricalDataClient(
         api_key=config.ALPACA_API_KEY,
         secret_key=config.ALPACA_API_SECRET,
     )
-    end = datetime.now(timezone.utc)
+    end = end or datetime.now(timezone.utc) - timedelta(minutes=20)  # free SIP excludes last 15 min
     start = end - timedelta(days=days)
 
     print(f"Fetching SPY daily bars ({days} days) for MA warmup ...")
@@ -138,7 +110,7 @@ def fetch_daily_closes(days: int) -> list[float]:
         timeframe=TimeFrame.Day,
         start=start,
         end=end,
-        feed=DataFeed.IEX,
+        feed=DataFeed.SIP,
     )
     bar_set = client.get_stock_bars(request)
 
@@ -171,185 +143,18 @@ def _patch_config(rsi_period: int, rsi_entry: float, rsi_exit: float,
 # Single backtest run
 # ---------------------------------------------------------------------------
 
-def run_single(bars: list[Bar], daily_closes: list[float],
-               rsi_period: int, rsi_entry: float, rsi_exit: float,
-               ma_period: int, max_hold_days: int) -> BacktestResult:
-    """Run OSB strategy with specific parameters on the provided bars."""
-    _patch_config(rsi_period, rsi_entry, rsi_exit, ma_period, max_hold_days)
+def osb_sizer(signal, ref_price: float, equity: float) -> float:
+    """30% of available equity, whole shares, never more than affordable."""
+    qty = max(int(equity * POSITION_PCT / ref_price), 1)
+    return float(min(qty, int(equity / ref_price)))
 
+
+def run_single(sessions, daily_closes: list[float], params: dict) -> list[Trade]:
+    """Run OSB with specific parameters over the grouped sessions."""
+    _patch_config(params["rsi_period"], params["rsi_entry"], params["rsi_exit"],
+                  params["ma_period"], params["max_hold_days"])
     strategy = OversoldBounceStrategy(daily_closes=daily_closes)
-    cash = STARTING_CASH
-    trades: list[BacktestTrade] = []
-
-    # Position state
-    is_open = False
-    direction = ""
-    entry_price = 0.0
-    qty = 0
-    strength = 0.0
-    stop_loss = 0.0
-    take_profit = 0.0
-    entry_time = None
-    trade_id = ""
-
-    # Group bars by session date
-    sessions: dict = {}
-    for bar in bars:
-        d = bar.timestamp.astimezone(ET).date()
-        sessions.setdefault(d, []).append(bar)
-
-    sorted_sessions = sorted(sessions.items())
-    last_session_date = sorted_sessions[-1][0]
-
-    for session_date, session_bars in sorted_sessions:
-        session_bars.sort(key=lambda b: b.timestamp)
-        is_last_session = (session_date == last_session_date)
-
-        for i, bar in enumerate(session_bars):
-            bars_by_symbol = {"SPY": bar}
-            is_last_bar = (i == len(session_bars) - 1)
-
-            # --- Exit check ---
-            if is_open:
-                exit_reason = None
-
-                # Force close on last bar of last session only (allow overnight)
-                if is_last_bar and is_last_session:
-                    exit_reason = "session_end"
-                elif is_open:
-                    pos = OpenPosition(
-                        symbol="SPY",
-                        direction=direction,
-                        qty=Decimal(qty),
-                        entry_price=Decimal(str(entry_price)),
-                        stop_loss=Decimal(str(stop_loss)),
-                        take_profit=Decimal(str(take_profit)),
-                        opened_at=entry_time,
-                        strategy=strategy.name,
-                        trade_id=trade_id,
-                    )
-                    exit_reason = strategy.check_exit(bars_by_symbol, pos)
-
-                if exit_reason:
-                    exit_price = float(bar.close)
-                    gross_pnl = (exit_price - entry_price) * qty
-                    cash += exit_price * qty
-                    slippage = SLIPPAGE_PER_SHARE * qty * 2
-                    cash -= slippage
-
-                    trades.append(BacktestTrade(
-                        strategy=strategy.name,
-                        direction=direction,
-                        symbol="SPY",
-                        entry_time=entry_time,
-                        exit_time=bar.timestamp,
-                        entry_price=entry_price,
-                        exit_price=exit_price,
-                        qty=qty,
-                        strength=strength,
-                        exit_reason=exit_reason,
-                        gross_pnl=gross_pnl,
-                        slippage=slippage,
-                    ))
-                    is_open = False
-
-            # --- Entry check ---
-            if not is_open and not is_last_bar:
-                signal = strategy.on_bars(bars_by_symbol, open_position=None)
-                if signal is not None:
-                    ep = float(bar.close)
-                    trade_cash = cash * POSITION_PCT
-                    q = max(int(trade_cash / ep), 1)
-
-                    # Enforce no margin
-                    max_affordable = int(cash / ep)
-                    q = min(q, max_affordable)
-                    if q <= 0:
-                        continue
-
-                    cash -= ep * q
-
-                    is_open = True
-                    direction = signal.direction
-                    entry_price = ep
-                    qty = q
-                    strength = signal.strength
-                    stop_loss = float(signal.stop_loss)
-                    take_profit = float(signal.take_profit)
-                    entry_time = bar.timestamp
-                    trade_id = str(bar.timestamp.timestamp())
-            else:
-                # Feed bars to strategy for state updates even when not entering
-                if not is_open:
-                    strategy.on_bars(bars_by_symbol, open_position=None)
-
-    params = {
-        "rsi_period": rsi_period,
-        "rsi_entry": rsi_entry,
-        "rsi_exit": rsi_exit,
-        "ma_period": ma_period,
-        "max_hold_days": max_hold_days,
-    }
-    return _compute_result(trades, params)
-
-
-# ---------------------------------------------------------------------------
-# Compute metrics
-# ---------------------------------------------------------------------------
-
-def _compute_result(trades: list[BacktestTrade], params: dict) -> BacktestResult:
-    if not trades:
-        return BacktestResult(
-            params=params, trades=trades, net_pnl=0, win_rate=0,
-            num_trades=0, avg_win=0, avg_loss=0, max_drawdown_pct=0,
-            sharpe=0, profit_factor=0, exit_reasons={},
-        )
-
-    wins = [t for t in trades if t.net_pnl > 0]
-    losses = [t for t in trades if t.net_pnl <= 0]
-    net_pnl = sum(t.net_pnl for t in trades)
-    win_rate = len(wins) / len(trades) * 100 if trades else 0
-    avg_win = sum(t.net_pnl for t in wins) / len(wins) if wins else 0
-    avg_loss = sum(t.net_pnl for t in losses) / len(losses) if losses else 0
-    total_wins = sum(t.net_pnl for t in wins)
-    total_losses = abs(sum(t.net_pnl for t in losses))
-    profit_factor = total_wins / total_losses if total_losses > 0 else float("inf")
-
-    # Max drawdown
-    equity = STARTING_CASH
-    peak = STARTING_CASH
-    max_dd = 0.0
-    for t in sorted(trades, key=lambda t: t.exit_time):
-        equity += t.net_pnl
-        peak = max(peak, equity)
-        dd = (peak - equity) / peak * 100
-        max_dd = max(max_dd, dd)
-
-    # Sharpe (annualized from daily P&L)
-    daily_pnl: dict[str, float] = {}
-    for t in trades:
-        d = t.exit_time.astimezone(ET).strftime("%Y-%m-%d")
-        daily_pnl[d] = daily_pnl.get(d, 0) + t.net_pnl
-    pnl_values = list(daily_pnl.values())
-    if len(pnl_values) > 1:
-        mean_daily = sum(pnl_values) / len(pnl_values)
-        std_daily = math.sqrt(
-            sum((p - mean_daily) ** 2 for p in pnl_values) / (len(pnl_values) - 1)
-        )
-        sharpe = (mean_daily / std_daily) * math.sqrt(252) if std_daily > 0 else 0
-    else:
-        sharpe = 0
-
-    reasons: dict[str, int] = {}
-    for t in trades:
-        reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
-
-    return BacktestResult(
-        params=params, trades=trades, net_pnl=net_pnl, win_rate=win_rate,
-        num_trades=len(trades), avg_win=avg_win, avg_loss=avg_loss,
-        max_drawdown_pct=max_dd, sharpe=sharpe, profit_factor=profit_factor,
-        exit_reasons=reasons,
-    )
+    return run_intraday(sessions, {"SPY": [strategy]}, osb_sizer, STARTING_CASH)
 
 
 # ---------------------------------------------------------------------------
@@ -365,102 +170,9 @@ PARAM_GRID = {
 }
 
 
-def run_optimization(bars: list[Bar], daily_closes: list[float]) -> list[BacktestResult]:
-    keys = list(PARAM_GRID.keys())
-    values = list(PARAM_GRID.values())
-    combos = list(itertools.product(*values))
-
-    print(f"Running {len(combos)} parameter combinations ...\n")
-    results: list[BacktestResult] = []
-
-    for idx, combo in enumerate(combos):
-        kwargs = dict(zip(keys, combo))
-        result = run_single(
-            bars, daily_closes,
-            rsi_period=kwargs["rsi_period"],
-            rsi_entry=kwargs["rsi_entry"],
-            rsi_exit=kwargs["rsi_exit"],
-            ma_period=kwargs["ma_period"],
-            max_hold_days=kwargs["max_hold_days"],
-        )
-        results.append(result)
-
-        if (idx + 1) % 50 == 0 or idx == len(combos) - 1:
-            print(f"  [{idx + 1}/{len(combos)}] completed")
-
-    results.sort(key=lambda r: r.sharpe, reverse=True)
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Display
-# ---------------------------------------------------------------------------
-
-def print_optimization_results(results: list[BacktestResult], top_n: int = 20) -> None:
-    print(f"\n{'=' * 100}")
-    print(f"  OSB OPTIMIZATION RESULTS — top {top_n} by Sharpe ratio")
-    print(f"{'=' * 100}\n")
-
-    header = (
-        f"  {'#':>3s}  {'Sharpe':>6s}  {'Net P&L':>10s}  {'Trades':>6s}  "
-        f"{'WinR%':>5s}  {'PF':>5s}  {'MaxDD%':>6s}  {'AvgWin':>8s}  {'AvgLoss':>8s}  "
-        f"{'RSIPer':>6s}  {'Entry':>5s}  {'Exit':>5s}  {'MA':>4s}  {'Hold':>4s}"
-    )
-    print(header)
-    print(f"  {'-' * (len(header) - 2)}")
-
-    for i, r in enumerate(results[:top_n]):
-        p = r.params
-        print(
-            f"  {i + 1:3d}  {r.sharpe:6.2f}  ${r.net_pnl:>+9,.0f}  {r.num_trades:6d}  "
-            f"{r.win_rate:5.1f}  {r.profit_factor:5.2f}  {r.max_drawdown_pct:6.2f}  "
-            f"${r.avg_win:>+7,.0f}  ${r.avg_loss:>+7,.0f}  "
-            f"{p['rsi_period']:>6}  {p['rsi_entry']:>5}  {p['rsi_exit']:>5}  "
-            f"{p['ma_period']:>4}  {p['max_hold_days']:>4}"
-        )
-
-    print()
-
-    # Bottom 3
-    print(f"  Bottom 3:")
-    for r in results[-3:]:
-        p = r.params
-        print(
-            f"       {r.sharpe:6.2f}  ${r.net_pnl:>+9,.0f}  {r.num_trades:6d}  "
-            f"{r.win_rate:5.1f}  {r.profit_factor:5.2f}  {r.max_drawdown_pct:6.2f}  "
-            f"${r.avg_win:>+7,.0f}  ${r.avg_loss:>+7,.0f}  "
-            f"{p['rsi_period']:>6}  {p['rsi_entry']:>5}  {p['rsi_exit']:>5}  "
-            f"{p['ma_period']:>4}  {p['max_hold_days']:>4}"
-        )
-    print()
-
-    # Best params summary
-    best = results[0]
-    print(f"  Best parameters (Sharpe={best.sharpe:.2f}, PnL=${best.net_pnl:+,.2f}):")
-    for k, v in best.params.items():
-        print(f"    {k} = {v}")
-    print()
-
-    # Exit reason breakdown for best
-    if best.exit_reasons:
-        print(f"  Exit reasons (best combo):")
-        for reason, count in sorted(best.exit_reasons.items()):
-            print(f"    {reason}: {count}")
-        print()
-
-    # Trade log for best
-    if best.trades:
-        print(f"  Trade log (best combo):")
-        print(f"  {'date':10s}  {'entry':>8s}  {'exit':>8s}  {'qty':>5s}  {'net_pnl':>9s}  reason")
-        print(f"  {'-' * 65}")
-        for t in sorted(best.trades, key=lambda t: t.entry_time):
-            et_entry = t.entry_time.astimezone(ET)
-            print(
-                f"  {et_entry.strftime('%Y-%m-%d'):10s}  "
-                f"{t.entry_price:8.2f}  {t.exit_price:8.2f}  "
-                f"{t.qty:5d}  {t.net_pnl:>+9.2f}  {t.exit_reason}"
-            )
-        print()
+def all_combos() -> list[dict]:
+    keys = list(PARAM_GRID)
+    return [dict(zip(keys, c)) for c in itertools.product(*PARAM_GRID.values())]
 
 
 # ---------------------------------------------------------------------------
@@ -475,23 +187,41 @@ if __name__ == "__main__":
                         help="Calendar days of daily closes for MA warmup (default 400)")
     parser.add_argument("--top", type=int, default=20,
                         help="Show top N results (default 20)")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Parallel worker processes (default min(6, cpu_count-1))")
     parser.add_argument("--debug", action="store_true",
                         help="Enable DEBUG logging")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.WARNING)
 
-    # Fetch data
     bars = fetch_bars(args.days)
     if not bars:
         print("No bars returned. Check your Alpaca credentials.")
         sys.exit(1)
 
-    daily_closes = fetch_daily_closes(args.warmup)
+    first_bar = bars[0].timestamp.astimezone(ET).replace(hour=0, minute=0, second=0, microsecond=0)
+    daily_closes = fetch_daily_closes(args.warmup, end=first_bar)
     if not daily_closes:
         print("No daily closes returned. Check your Alpaca credentials.")
         sys.exit(1)
 
-    # Run grid search
-    results = run_optimization(bars, daily_closes)
-    print_optimization_results(results, top_n=args.top)
+    sessions = group_sessions(bars)
+    dates, opens, closes = session_series(sessions)
+    combos = all_combos()
+    print(f"Running {len(combos)} parameter combinations ...\n")
+
+    rows = evaluate_grid(combos, lambda p: run_single(sessions, daily_closes, p),
+                         dates, closes, workers=args.workers)
+    best = print_grid_report("OSB", rows, dates, opens["SPY"], closes["SPY"],
+                             list(PARAM_GRID), top_n=args.top)
+
+    if best is not None:
+        trades = run_single(sessions, daily_closes, best.params)
+        print(f"  Exit reasons (chosen combo, full window):")
+        reasons: dict[str, int] = {}
+        for t in trades:
+            reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
+        for r, n in sorted(reasons.items()):
+            print(f"    {r}: {n}")
+        print()
