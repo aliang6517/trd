@@ -19,6 +19,7 @@ from core.models import Bar
 ET = pytz.timezone("America/New_York")
 
 logger = logging.getLogger(__name__)
+_FEED = DataFeed.SIP if config.DATA_FEED == "sip" else DataFeed.IEX
 
 
 class DataService:
@@ -34,7 +35,7 @@ class DataService:
         Fetch the latest bar for each symbol. Returns only bars newer than the
         last seen timestamp to deduplicate repeated ticks.
         """
-        request = StockLatestBarRequest(symbol_or_symbols=symbols or ["SPY"], feed=DataFeed.IEX)
+        request = StockLatestBarRequest(symbol_or_symbols=symbols or ["SPY"], feed=_FEED)
         try:
             raw = self._client.get_stock_latest_bar(request)
         except Exception:
@@ -82,7 +83,7 @@ class DataService:
             timeframe=TimeFrame.Minute,
             start=start,
             end=end,
-            feed=DataFeed.IEX,
+            feed=_FEED,
         )
         try:
             bar_set = self._client.get_stock_bars(request)
