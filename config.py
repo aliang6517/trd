@@ -41,7 +41,7 @@ class Config:
     # Position sizing & risk
     POSITION_SIZE_PCT: Decimal = _decimal("POSITION_SIZE_PCT", "0.20")  # % of cash per trade
     MAX_DAILY_LOSS_PCT: Decimal = _decimal("MAX_DAILY_LOSS_PCT", "0.02")
-    RISK_PER_TRADE_PCT: Decimal = _decimal("RISK_PER_TRADE_PCT", "0.001")    # equity risked per trade (entry-to-stop)
+    RISK_PER_TRADE_PCT: Decimal = _decimal("RISK_PER_TRADE_PCT", "0.005")    # equity risked per trade (entry-to-stop)
     MAX_POSITION_PCT: Decimal = _decimal("MAX_POSITION_PCT", "0.30")         # max notional per position, % of equity
     MAX_GROSS_EXPOSURE_PCT: Decimal = _decimal("MAX_GROSS_EXPOSURE_PCT", "0.60")  # max total gross notional, % of equity
 

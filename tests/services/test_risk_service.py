@@ -7,6 +7,7 @@ import pytest
 
 from core.models import OpenPosition, Portfolio, Signal
 from core.state import SharedState
+from config import config
 from services.risk_service import RiskService
 
 
@@ -28,7 +29,9 @@ def _sig(strategy, direction="long", entry="500", stop="495", **meta):
 def risk():
     state = SharedState()
     state.portfolio = Portfolio(cash=Decimal("100000"))
-    with patch.object(RiskService, "_in_market_hours", return_value=True):
+    # Pin risk-per-trade so the expected quantities don't depend on the config default
+    with patch.object(RiskService, "_in_market_hours", return_value=True), \
+         patch.object(config, "RISK_PER_TRADE_PCT", Decimal("0.001")):
         yield RiskService(state, MagicMock()), state
 
 
