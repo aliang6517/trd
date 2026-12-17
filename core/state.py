@@ -1,12 +1,12 @@
 from decimal import Decimal
-from typing import Optional
 from core.models import OpenPosition, Portfolio
 
 
 class SharedState:
     def __init__(self) -> None:
         self.portfolio: Portfolio = Portfolio(cash=Decimal(0))
-        self.open_position: Optional[OpenPosition] = None   # None = flat
+        # One open position per strategy, keyed by strategy name (empty = flat)
+        self.open_positions: dict[str, OpenPosition] = {}
         self.killed: bool = False
         # Market regime (set by SentimentService at 9:31 AM)
         self.regime: str = "neutral"          # "bullish" | "neutral" | "bearish" | "crisis"

@@ -129,8 +129,8 @@ class TestShortCashAdjustment:
 
         # 10_000 + 450 * 10 = 14_500
         assert state.portfolio.cash == Decimal("14500.00")
-        assert state.open_position is not None
-        assert state.open_position.direction == "short"
+        assert "orb" in state.open_positions
+        assert state.open_positions["orb"].direction == "short"
 
     def test_short_exit_debits_cash(self):
         """Covering a short should DEBIT cash by cover_price × qty."""
@@ -142,7 +142,7 @@ class TestShortCashAdjustment:
             take_profit=Decimal("440"), opened_at=datetime.now(timezone.utc),
             strategy="orb", trade_id="ord1",
         )
-        state.open_position = pos
+        state.open_positions[pos.strategy] = pos
 
         # Cover at 440 — profitable short
         exit_order = Order(
@@ -158,7 +158,7 @@ class TestShortCashAdjustment:
         assert state.portfolio.cash == Decimal("10100.00")
         # pnl: (450 - 440) * 10 = 100
         assert state.portfolio.realized_pnl == Decimal("100")
-        assert state.open_position is None
+        assert state.open_positions == {}
 
     def test_long_round_trip_cash_consistency(self):
         """Long round-trip: cash after exit = starting_cash + pnl."""
@@ -254,7 +254,7 @@ class TestMarkToMarketKillSwitch:
             strategy="orb", trade_id="t1",
         )
         state.portfolio.cash = Decimal("1000")   # cash after fill
-        state.open_position = pos
+        state.open_positions[pos.strategy] = pos
         state.portfolio.daily_pnl = Decimal("0")
 
         # Last price = 440 → unrealized = (440-450)*20 = -200
@@ -271,7 +271,7 @@ class TestMarkToMarketKillSwitch:
         repo = MagicMock()
         with patch("services.portfolio_service.TradingClient"):
             svc = PortfolioService(state, repo, bus)
-        state.open_position = OpenPosition(
+        state.open_positions["orb"] = OpenPosition(
             symbol="SPY", direction="long", qty=Decimal("20"),
             entry_price=Decimal("450"), stop_loss=Decimal("440"),
             take_profit=Decimal("460"), opened_at=datetime.now(timezone.utc),
@@ -294,7 +294,7 @@ class TestMarkToMarketKillSwitch:
             strategy="orb", trade_id="t2",
         )
         state.portfolio.cash = Decimal("1000")
-        state.open_position = pos
+        state.open_positions[pos.strategy] = pos
         state.portfolio.daily_pnl = Decimal("0")
 
         # Last price = 449 → unrealized = (449-450)*20 = -20
@@ -312,3 +312,49 @@ class TestMarkToMarketKillSwitch:
         svc.sync(latest_bar=bar)
 
         assert state.killed is False
+
+
+# ---------------------------------------------------------------------------
+# Multiple concurrent positions
+# ---------------------------------------------------------------------------
+
+def _pos(strategy, direction, qty, entry, trade_id=None):
+    return OpenPosition(
+        symbol="SPY", direction=direction, qty=Decimal(str(qty)),
+        entry_price=Decimal(str(entry)), stop_loss=Decimal("1"),
+        take_profit=Decimal("1000"), opened_at=datetime.now(timezone.utc),
+        strategy=strategy, trade_id=trade_id or strategy,
+    )
+
+
+class TestMultiplePositions:
+    def test_equity_sums_over_positions(self):
+        p = Portfolio(cash=Decimal("1000"))
+        positions = {"a": _pos("a", "long", 10, 450), "b": _pos("b", "long", 5, 450)}
+        assert equity(p, Decimal("440"), positions) == Decimal("1000") + Decimal("440") * 15
+
+    def test_kill_switch_marks_both_positions(self):
+        """Each position alone is a ~1% loss; together they breach 2%."""
+        svc, state = _make_svc()
+        state.portfolio.cash = Decimal("1000")
+        state.open_positions["a"] = _pos("a", "long", 10, 450)
+        state.open_positions["b"] = _pos("b", "long", 10, 450)
+        # price 440: unrealized = -100 each = -200; equity = 1000 + 8800 = 9800 -> 2.04%
+        svc.sync(latest_bar=_make_bar(440.0))
+        assert state.killed is True
+
+    def test_one_position_alone_does_not_kill(self):
+        svc, state = _make_svc()
+        state.portfolio.cash = Decimal("5500")
+        state.open_positions["a"] = _pos("a", "long", 10, 450)
+        svc.sync(latest_bar=_make_bar(440.0))   # -100 / 9900 ~ 1%
+        assert state.killed is False
+
+    def test_exit_removes_only_that_strategy(self):
+        svc, state = _make_svc()
+        a, b = _pos("a", "long", 10, 450), _pos("b", "short", 5, 450)
+        state.open_positions.update({"a": a, "b": b})
+        order = _make_order("long", 455.0, 10, "a_exit")
+        order.side = "SELL"
+        svc.on_exit(order, a, "take_profit")
+        assert list(state.open_positions) == ["b"]

@@ -34,8 +34,16 @@ MOC_STRATEGIES = frozenset({"oversold_bounce"})
 # enforces (informational only); the harness must not invent a target for them.
 NO_TARGET_STRATEGIES = frozenset({"oversold_bounce", "vwap_trend"})
 
-# sizer(signal, reference_price, available_equity) -> qty (<= 0 means skip)
-Sizer = Callable[[object, float, float], float]
+# Legacy sizer: sizer(signal, reference_price, available_equity) -> qty (<= 0 means skip)
+# With `rules`: sizer(signal, reference_price, equity, gross_room) -> qty (<= 0 means skip)
+Sizer = Callable[..., float]
+
+
+@dataclass
+class PortfolioRules:
+    """Live-risk-service parity: opposite-direction block + gross exposure cap."""
+    max_gross_pct: float          # cap on total gross notional as a fraction of equity
+    block_opposite: bool = True   # Alpaca nets per symbol: no opposite-side entries
 
 
 def group_sessions(bars: list[Bar]) -> list[tuple[date, dict[str, list[Bar]]]]:
@@ -93,11 +101,13 @@ class _Slot:
 
 def run_intraday(sessions, strategies_by_symbol: dict[str, list], sizer: Sizer,
                  starting_cash: float, model: CostModel = COSTS,
-                 moc_names=MOC_STRATEGIES) -> list[Trade]:
+                 moc_names=MOC_STRATEGIES,
+                 rules: Optional[PortfolioRules] = None) -> list[Trade]:
     """
     Replay grouped sessions through the strategies.  All slots share one capital
     pool: available equity for sizing = realised equity minus notional of every
-    currently open position.  For a standalone run pass a single strategy.
+    currently open position (legacy sizer), or, when `rules` is given, the
+    realised equity plus the remaining gross-exposure room (live parity).  For a standalone run pass a single strategy.
     """
     slots: dict[str, list[_Slot]] = {
         sym: [_Slot(s, sym, getattr(s, "name", "") in moc_names) for s in strats]
@@ -113,7 +123,18 @@ def run_intraday(sessions, strategies_by_symbol: dict[str, list], sizer: Sizer,
         return max(realized[0] - open_notional, 0.0)
 
     def enter(sl: _Slot, signal, ref: float, bar: Bar, moc: bool) -> None:
-        qty = sizer(signal, ref, available())
+        if rules is None:
+            qty = sizer(signal, ref, available())
+        else:
+            if rules.block_opposite and any(
+                    o.pos and o.symbol == sl.symbol and o.pos.direction != signal.direction
+                    for o in all_slots):
+                return
+            gross = sum(o.pos.qty * o.pos.entry_ref for o in all_slots if o.pos)
+            room = rules.max_gross_pct * realized[0] - gross
+            if room <= 0:
+                return
+            qty = sizer(signal, ref, realized[0], room)
         if qty is None or qty <= 0:
             return
         sl.pos = _Pos(direction=signal.direction, qty=qty, entry_ref=ref,

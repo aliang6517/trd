@@ -3,7 +3,7 @@ Backtest runner — replays 1-minute bars through all strategies.
 
 Usage:
     python -m backtest.main                                # SPY, last 60 days
-    python -m backtest.main --days 365 --pos 1.0          # 1 year, 100% position
+    python -m backtest.main --days 365                    # 1 year
     python -m backtest.main --days 365 --symbols SPY,TSLA # multi-symbol
 
 Assumptions (see backtest/fills.py and backtest/engine.py):
@@ -14,8 +14,11 @@ Assumptions (see backtest/fills.py and backtest/engine.py):
     open; stop beats target when both touch).
   - Costs: $0.01/share/side slippage, $0 commission, FINRA TAF, SEC fee,
     0.3%/yr short borrow (single CostModel in backtest/fills.py).
-  - Starting cash: $100,000.  Sizing = fraction of available equity at the
-    fill (realised equity minus open notional); not capped at 100%.
+  - Starting cash: $100,000.  Sizing and portfolio rules mirror live RiskService:
+    services/sizing.py size_position() (risk-based, RISK_PER_TRADE_PCT /
+    MAX_POSITION_PCT), no opposite-direction entry on a symbol that already has
+    a position, and total gross notional <= MAX_GROSS_EXPOSURE_PCT of (realised)
+    equity.  Neutral regime multiplier (1.0).
   - Intraday-only strategies are flattened at the session's last-bar close.
   - Reported both combined (shared capital) and per strategy STANDALONE
     (own capital, one position per symbol at a time).
@@ -42,11 +45,12 @@ from algo.oversold_bounce_strategy import OversoldBounceStrategy
 from algo.pm_momentum_strategy import PMmomentumStrategy
 from algo.vwap_reversion_strategy import VWAPReversionStrategy
 from algo.vwap_trend_strategy import VWAPTrendStrategy
-from backtest.engine import group_sessions, run_intraday, session_series
+from backtest.engine import PortfolioRules, group_sessions, run_intraday, session_series
 from backtest.fills import (STARTING_CASH, Trade, buy_and_hold_metrics,
                             compute_metrics, metrics_line, print_benchmark)
 from config import config
 from core.models import Bar
+from services.sizing import size_position
 
 ET = pytz.timezone("America/New_York")
 
@@ -140,6 +144,8 @@ def fetch_daily_closes(days: int, symbol: str = "SPY", end: datetime | None = No
 
 STRATEGY_NAMES = ["gap_fill", "orb", "momentum", "midday_reversal", "vwap_reversion",
                   "vwap_trend", "pm_momentum", "oversold_bounce"]
+# Keep in sync with the strategies enabled in main.py
+LIVE_STRATEGY_NAMES = {"gap_fill", "vwap_trend", "pm_momentum", "oversold_bounce"}
 
 
 def _make_strategies(symbol: str, daily_closes: list[float] | None = None,
@@ -167,27 +173,39 @@ def _make_strategies(symbol: str, daily_closes: list[float] | None = None,
 # Core backtest
 # ---------------------------------------------------------------------------
 
-def make_sizer(position_pct: float):
-    """Signal -> share count from available equity (no cap at 100%, as before)."""
-    def sizer(signal, ref_price: float, equity: float) -> float:
-        override_pct = signal.metadata.get("position_pct")
-        pct = override_pct if override_pct is not None else position_pct * max(signal.strength, 0.5)
-        raw_qty = equity * pct / ref_price
-        if signal.direction == "short":
-            return float(max(int(raw_qty), 1))     # shorts: whole shares only
-        return max(round(raw_qty, 2), 0.01)
+def make_sizer():
+    """Live-parity sizer: the same size_position() RiskService uses, neutral regime."""
+    def sizer(signal, ref_price: float, equity: float, gross_room: float) -> float:
+        override = signal.metadata.get("position_pct")
+        qty = size_position(
+            direction=signal.direction, entry_price=ref_price,
+            stop_loss=signal.stop_loss, strength=signal.strength, equity=equity,
+            risk_per_trade_pct=config.RISK_PER_TRADE_PCT,
+            max_position_pct=config.MAX_POSITION_PCT,
+            regime_mult=1,    # no sentiment regime in the backtest
+            position_pct_override=override, gross_room=gross_room,
+        )
+        return float(qty) if qty is not None else 0.0
     return sizer
 
 
-def run_backtest(sessions, position_pct: float, symbols: list[str],
+def make_rules() -> PortfolioRules:
+    return PortfolioRules(max_gross_pct=float(config.MAX_GROSS_EXPOSURE_PCT), block_opposite=True)
+
+
+def run_backtest(sessions, symbols: list[str],
                  daily_closes_by_symbol: dict[str, list[float]],
-                 only: str | None = None) -> list[Trade]:
-    """Combined run (only=None, shared capital) or one strategy standalone."""
+                 only: str | None = None,
+                 include: set[str] | None = None) -> list[Trade]:
+    """Combined run (only=None, shared capital) or one strategy standalone.
+    include: restrict the combined run to these strategy names."""
     strategies_by_symbol = {
-        sym: _make_strategies(sym, daily_closes=daily_closes_by_symbol.get(sym), only=only)
+        sym: [s for s in _make_strategies(sym, daily_closes=daily_closes_by_symbol.get(sym), only=only)
+              if include is None or s.name in include]
         for sym in symbols
     }
-    return run_intraday(sessions, strategies_by_symbol, make_sizer(position_pct), STARTING_CASH)
+    return run_intraday(sessions, strategies_by_symbol, make_sizer(), STARTING_CASH,
+                        rules=make_rules())
 
 
 # ---------------------------------------------------------------------------
@@ -195,13 +213,14 @@ def run_backtest(sessions, position_pct: float, symbols: list[str],
 # ---------------------------------------------------------------------------
 
 def print_results(sessions, combined: list[Trade], standalone: dict[str, list[Trade]],
-                  days: int, position_pct: float, symbols: list[str]) -> None:
+                  days: int, symbols: list[str]) -> None:
     dates, opens, closes = session_series(sessions)
     bench_sym = symbols[0]
     bench = buy_and_hold_metrics(dates, opens[bench_sym], closes[bench_sym], STARTING_CASH)
 
     print(f"{'=' * 110}")
-    print(f"  BACKTEST RESULTS - {days} days - {','.join(symbols)} 1-min - pos={position_pct:.0%} - "
+    print(f"  BACKTEST RESULTS - {days} days - {','.join(symbols)} 1-min - risk={config.RISK_PER_TRADE_PCT:.2%}/trade, "
+          f"maxpos={config.MAX_POSITION_PCT:.0%}, gross<={config.MAX_GROSS_EXPOSURE_PCT:.0%} - "
           f"{dates[0]} -> {dates[-1]} ({len(dates)} sessions)")
     print(f"{'=' * 110}\n")
 
@@ -252,8 +271,9 @@ def print_results(sessions, combined: list[Trade], standalone: dict[str, list[Tr
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Backtest intraday strategies")
     parser.add_argument("--days", type=int, default=60, help="Calendar days to backtest")
-    parser.add_argument("--pos", type=float, default=float(config.POSITION_SIZE_PCT), help="Max position size as fraction of equity; strength scales 50-100%% of this (default: live POSITION_SIZE_PCT)")
     parser.add_argument("--symbols", type=str, default="SPY", help="Comma-separated symbols (default: SPY)")
+    parser.add_argument("--strategies", type=str, default="all",
+                        help="Comma-separated strategy names for the combined run, 'all', or 'live' (the set enabled in main.py)")
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     args = parser.parse_args()
 
@@ -270,7 +290,13 @@ if __name__ == "__main__":
     daily_closes_by_symbol = {sym: fetch_daily_closes(400, sym, end=first_bar) for sym in symbols}
     sessions = group_sessions(bars)
 
-    combined = run_backtest(sessions, args.pos, symbols, daily_closes_by_symbol)
-    standalone = {name: run_backtest(sessions, args.pos, symbols, daily_closes_by_symbol, only=name)
-                  for name in STRATEGY_NAMES}
-    print_results(sessions, combined, standalone, args.days, args.pos, symbols)
+    if args.strategies == "all":
+        include = None
+    elif args.strategies == "live":
+        include = LIVE_STRATEGY_NAMES
+    else:
+        include = {n.strip() for n in args.strategies.split(",")}
+    combined = run_backtest(sessions, symbols, daily_closes_by_symbol, include=include)
+    standalone = {name: run_backtest(sessions, symbols, daily_closes_by_symbol, only=name)
+                  for name in STRATEGY_NAMES if include is None or name in include}
+    print_results(sessions, combined, standalone, args.days, symbols)

@@ -11,13 +11,14 @@ Architecture:
 
 Tick flow (every 60s during market hours):
   1. Fetch SPY bars from Alpaca
-  2. If a position is open: run its strategy's check_exit()
-  3. If flat: try each strategy's on_bars() in priority order (first signal wins)
-  4. RiskService  → validate sizing, market hours, daily loss limit
+  2. For every strategy holding a position: run its check_exit()
+  3. Run every strategy's on_bars() (own position or None); each signal goes on
+  4. RiskService  → one position per strategy, no opposite direction on a symbol,
+                    gross exposure cap, risk-based sizing, daily loss limit
   5. ExecutionService → submit market order
   6. PortfolioService → record fill, mark-to-market, persist snapshot
 
-Strategy priority order (tried sequentially when flat):
+Strategy priority order (signals are processed in this order each tick):
   1. GapFillStrategy         — fires at 9:30 ET on qualifying gaps
   2. ORBStrategy             — fires after 9:45 ET on range breakouts
   3. MomentumStrategy        — fires at 10:00 ET on 30-min trend continuation
@@ -120,6 +121,24 @@ def warmup_strategies(data_svc: DataService, strategies: list) -> None:
     logger.info("Warmup complete. Strategies have correct session state.")
 
 
+def flatten_all(
+    data_svc: DataService,
+    exec_svc: ExecutionService,
+    portfolio_svc: PortfolioService,
+    reason: str,
+) -> None:
+    """Close EVERY open position (one market order per strategy's qty)."""
+    bars = data_svc.fetch(symbols=SYMBOLS)
+    bars_by_symbol = {b.symbol: b for b in bars} if bars else {}
+    for pos in list(state.open_positions.values()):
+        order = exec_svc.execute_exit(pos, bars_by_symbol, reason)
+        if order:
+            portfolio_svc.on_exit(order, pos, reason)
+        else:
+            logger.error("%s: failed to flatten %s (%s) - will retry next tick",
+                         reason, pos.symbol, pos.strategy)
+
+
 def tick(
     data_svc: DataService,
     strategies: list,
@@ -128,17 +147,10 @@ def tick(
     portfolio_svc: PortfolioService,
 ) -> None:
     if state.killed:
-        # Flatten any open position — a kill with an open position must not
-        # leave it unmonitored (stops would never be checked again).
-        if state.open_position is not None:
-            bars = data_svc.fetch(symbols=SYMBOLS)
-            bars_by_symbol = {b.symbol: b for b in bars} if bars else {}
-            pos = state.open_position
-            order = exec_svc.execute_exit(pos, bars_by_symbol, "kill_switch")
-            if order:
-                portfolio_svc.on_exit(order, pos, "kill_switch")
-            else:
-                logger.error("Kill switch: failed to flatten %s — will retry next tick", pos.symbol)
+        # Flatten every open position - a kill with open positions must not
+        # leave them unmonitored (stops would never be checked again).
+        if state.open_positions:
+            flatten_all(data_svc, exec_svc, portfolio_svc, "kill_switch")
             return
         logger.warning("Kill switch active — skipping tick.")
         return
@@ -151,33 +163,32 @@ def tick(
     bars_by_symbol = {b.symbol: b for b in bars}
     latest_spy_bar = bars_by_symbol.get("SPY")
 
-    # 2. Exit check — if we have an open position, ask its strategy whether to close
-    if state.open_position is not None:
-        pos = state.open_position
-        for strategy in strategies:
-            if strategy.name == pos.strategy:
-                exit_reason = strategy.check_exit(bars_by_symbol, pos)
-                if exit_reason:
-                    order = exec_svc.execute_exit(pos, bars_by_symbol, exit_reason)
-                    if order:
-                        portfolio_svc.on_exit(order, pos, exit_reason)
-                break
-
-    # 3. Entry check — try each strategy in priority order, first signal wins
-    if state.open_position is None:
-        for strategy in strategies:
-            signal_obj = strategy.on_bars(bars_by_symbol, state.open_position)
-            if signal_obj is None:
-                continue
-            approved, result = risk_svc.check_signal(signal_obj)
-            if not approved:
-                logger.debug("Signal rejected [%s]: %s", strategy.name, result)
-                continue
-
-            order = exec_svc.execute_entry(result, bars_by_symbol)
+    # 2. Exit check — every strategy with a position decides whether to close it.
+    #    Exits are market orders for that strategy's qty only.
+    for strategy in strategies:
+        pos = state.open_positions.get(strategy.name)
+        if pos is None:
+            continue
+        exit_reason = strategy.check_exit(bars_by_symbol, pos)
+        if exit_reason:
+            order = exec_svc.execute_exit(pos, bars_by_symbol, exit_reason)
             if order:
-                portfolio_svc.on_fill(order, result)
-            break   # one position at a time
+                portfolio_svc.on_exit(order, pos, exit_reason)
+
+    # 3. Entry check — EVERY strategy sees every bar (its own open position or
+    #    None) so state machines stay in sync; signals go risk -> exec -> portfolio.
+    for strategy in strategies:
+        signal_obj = strategy.on_bars(bars_by_symbol, state.open_positions.get(strategy.name))
+        if signal_obj is None:
+            continue
+        approved, result = risk_svc.check_signal(signal_obj)
+        if not approved:
+            logger.info("Signal rejected [%s]: %s", strategy.name, result)
+            continue
+
+        order = exec_svc.execute_entry(result, bars_by_symbol)
+        if order:
+            portfolio_svc.on_fill(order, result)
 
     # 4. Persist portfolio snapshot and evaluate mark-to-market kill switch
     portfolio_svc.sync(latest_bar=latest_spy_bar)
@@ -205,7 +216,7 @@ def main() -> None:
     # Strategies in priority order (first signal wins when flat)
     strategies = [
         GapFillStrategy(),          # 9:30 ET — fade opening gaps
-        ORBStrategy(),              # 9:45 ET — opening range breakout
+        # ORBStrategy(),            # disabled: PF 0.93 with risk-based sizing (2026-12) — 9:45 ET — opening range breakout
         # MomentumStrategy(),       # disabled: -2.3%/yr net (SIP backtest, 2026-12) — 10:00 ET — 30-min momentum continuation
         # MidDayReversalStrategy(), # disabled: -0.6%/yr, fails out-of-sample (2026-12) — 12:00–14:00 ET — fade midday extremes
         # VWAPReversionStrategy(),  # disabled: 408 trades, PF 1.01 — churns and hogs the slot (2026-12) — 10:00–14:30 ET — VWAP mean reversion
@@ -231,6 +242,8 @@ def main() -> None:
         return
 
     portfolio_svc.start()
+    # Rebuild overnight positions (the process exits at 16:00) and reconcile with broker
+    portfolio_svc.restore_positions()
 
     # Compute market regime at startup
     sentiment_svc.compute_regime()

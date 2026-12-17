@@ -114,6 +114,30 @@ class Repository:
         )
         self._conn.commit()
 
+    def get_open_entry_legs(self) -> list[dict]:
+        """
+        Entry legs whose round_trip_id has no exit leg yet (positions still open),
+        oldest first. An entry leg is the row whose id equals its round_trip_id;
+        exit legs share the round_trip_id but have a different id.
+        """
+        cur = self._conn.execute(
+            """
+            SELECT * FROM trades e
+            WHERE e.round_trip_id IS NOT NULL
+              AND e.id = e.round_trip_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM trades x
+                  WHERE x.round_trip_id = e.round_trip_id AND x.id != e.id
+              )
+            ORDER BY e.filled_at ASC
+            """
+        )
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+        for r in rows:
+            r["metadata"] = json.loads(r["metadata"]) if r.get("metadata") else {}
+        return rows
+
     def get_trades_today(self) -> list[dict]:
         """Returns all trades filled today (UTC date), oldest first."""
         today = date.today().isoformat()
