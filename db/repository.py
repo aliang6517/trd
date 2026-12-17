@@ -94,7 +94,10 @@ class Repository:
         )
         self._conn.commit()
 
-    def save_portfolio_snapshot(self, portfolio: Portfolio) -> None:
+    def save_portfolio_snapshot(self, portfolio: Portfolio, total_value: Optional[Decimal] = None) -> None:
+        """total_value: mark-to-market equity if known; defaults to portfolio.total_value (cash)."""
+        if total_value is None:
+            total_value = portfolio.total_value
         self._conn.execute(
             """
             INSERT INTO portfolio_snapshots
@@ -104,7 +107,7 @@ class Repository:
             (
                 portfolio.timestamp.isoformat(),
                 float(portfolio.cash),
-                float(portfolio.total_value),
+                float(total_value),
                 float(portfolio.realized_pnl),
                 float(portfolio.daily_pnl),
             ),

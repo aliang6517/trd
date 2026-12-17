@@ -5,21 +5,40 @@ Persists fills and portfolio snapshots to SQLite.
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Optional
 
 from alpaca.trading.client import TradingClient
 
 from config import config
-from core.models import OpenPosition, Order, Portfolio, Signal
+from core.event_bus import EventBus, Topics
+from core.models import Bar, OpenPosition, Order, Portfolio, Signal
 from core.state import SharedState
 from db.repository import Repository
 
 logger = logging.getLogger(__name__)
 
 
+def equity(portfolio: Portfolio, last_price: Optional[Decimal], pos: Optional[OpenPosition]) -> Decimal:
+    """
+    Compute mark-to-market equity.
+
+    - Flat:  cash
+    - Long:  cash + last_price * qty   (stock held, cash was debited on fill)
+    - Short: cash - last_price * qty   (stock owed, cash was credited on fill)
+    """
+    if pos is None or last_price is None:
+        return portfolio.cash
+    if pos.direction == "long":
+        return portfolio.cash + last_price * pos.qty
+    else:  # short
+        return portfolio.cash - last_price * pos.qty
+
+
 class PortfolioService:
-    def __init__(self, state: SharedState, repo: Repository) -> None:
+    def __init__(self, state: SharedState, repo: Repository, bus: Optional[EventBus] = None) -> None:
         self._state = state
         self._repo = repo
+        self._bus = bus   # used for kill-switch broadcast from sync()
         self._trading_client = TradingClient(
             api_key=config.ALPACA_API_KEY,
             secret_key=config.ALPACA_API_SECRET,
@@ -50,6 +69,8 @@ class PortfolioService:
 
         if signal.direction == "long":
             portfolio.cash -= fill_price * qty
+        else:  # short — receive proceeds
+            portfolio.cash += fill_price * qty
 
         portfolio.timestamp = datetime.now(timezone.utc)
 
@@ -91,8 +112,9 @@ class PortfolioService:
         if pos.direction == "long":
             pnl = (exit_price - pos.entry_price) * pos.qty
             portfolio.cash += exit_price * pos.qty
-        else:  # short
+        else:  # short — pay cover cost
             pnl = (pos.entry_price - exit_price) * pos.qty
+            portfolio.cash -= exit_price * pos.qty
 
         portfolio.realized_pnl += pnl
         portfolio.daily_pnl += pnl
@@ -120,16 +142,58 @@ class PortfolioService:
     # Mark-to-market + snapshot
     # ------------------------------------------------------------------
 
-    def sync(self) -> None:
-        """Persist a portfolio snapshot each tick."""
+    def reset_daily(self) -> None:
+        """Zero out daily_pnl at the start of each session (9:30 AM ET cron job)."""
+        self._state.portfolio.daily_pnl = Decimal(0)
+        logger.info("Daily P&L reset for new session.")
+
+    def sync(self, latest_bar: Optional[Bar] = None) -> None:
+        """
+        Persist a portfolio snapshot each tick.
+
+        Also evaluates the intraday kill-switch using mark-to-market equity:
+          realized_daily_pnl + unrealized_pnl  vs  starting equity
+
+        Pass the most recent Bar so we can compute unrealized P&L on open positions.
+        """
         portfolio = self._state.portfolio
-        portfolio.timestamp = datetime.now(timezone.utc)
-        self._repo.save_portfolio_snapshot(portfolio)
         pos = self._state.open_position
+
+        # Compute unrealized P&L from the live price
+        unrealized = Decimal(0)
+        if pos is not None and latest_bar is not None:
+            last_price = latest_bar.close
+            if pos.direction == "long":
+                unrealized = (last_price - pos.entry_price) * pos.qty
+            else:
+                unrealized = (pos.entry_price - last_price) * pos.qty
+
+        # Evaluate kill switch using mark-to-market equity as the denominator
+        last_price = latest_bar.close if latest_bar is not None else None
+        total_equity = equity(portfolio, last_price, pos)
+        if total_equity > 0 and not self._state.killed:
+            intraday_pnl = portfolio.daily_pnl + unrealized
+            daily_loss_pct = -intraday_pnl / total_equity
+            if daily_loss_pct >= config.MAX_DAILY_LOSS_PCT:
+                logger.error(
+                    "Kill switch triggered in sync(): intraday loss %.2f%% (realized=%.2f unrealized=%.2f)",
+                    float(daily_loss_pct * 100),
+                    float(portfolio.daily_pnl),
+                    float(unrealized),
+                )
+                self._state.kill()
+                if self._bus is not None:
+                    self._bus.publish(Topics.KILL_SWITCH, {"reason": "daily_loss_limit"})
+
+        portfolio.timestamp = datetime.now(timezone.utc)
+        self._repo.save_portfolio_snapshot(portfolio, total_value=total_equity)
+
         logger.debug(
-            "Portfolio: cash=%.2f open=%s realized_pnl=%.2f daily_pnl=%.2f",
+            "Portfolio: cash=%.2f open=%s realized_pnl=%.2f daily_pnl=%.2f unrealized=%.2f equity=%.2f",
             portfolio.cash,
             f"{pos.direction}/{pos.symbol}" if pos else "none",
             float(portfolio.realized_pnl),
             float(portfolio.daily_pnl),
+            float(unrealized),
+            float(total_equity),
         )

@@ -28,7 +28,7 @@ Filters:
 """
 import math
 from collections import deque
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 
@@ -94,6 +94,11 @@ class VWAPTrendStrategy:
         self._current_vwap: float = 0.0
         self._current_std_dev: float = 0.0
 
+        # Idempotency guard: track the last bar timestamp that was ingested so
+        # the same bar is never double-counted when both on_bars and check_exit
+        # run on the same tick.
+        self._last_ingested_ts: Optional[datetime] = None
+
     def _rolling_std_dev(self) -> float:
         if len(self._recent_closes) < config.VWAP_ROLLING_WINDOW:
             return 0.0
@@ -111,6 +116,35 @@ class VWAPTrendStrategy:
             return 0.0
         return (current_vwap - past_vwap) / past_vwap
 
+    def _ingest_bar(self, bar: Bar, et_time) -> bool:
+        """
+        Accumulate VWAP/std_dev state for this bar.  Returns True if the bar
+        was actually ingested, False if it was already seen (idempotent guard).
+        """
+        if self._last_ingested_ts == bar.timestamp:
+            return False   # already ingested this tick — skip
+
+        is_regular = (et_time.hour, et_time.minute) >= (9, 30)
+        if is_regular:
+            close = float(bar.close)
+            tp = (float(bar.high) + float(bar.low) + close) / 3.0
+            vol = float(bar.volume) if bar.volume > 0 else 1.0
+            self._cum_volume += vol
+            self._cum_tp_vol += tp * vol
+            self._bar_count += 1
+            self._recent_closes.append(close)
+
+            vwap = self._cum_tp_vol / self._cum_volume if self._cum_volume > 0 else 0.0
+            self._current_vwap = vwap
+            self._vwap_history.append(vwap)
+        else:
+            vwap = self._cum_tp_vol / self._cum_volume if self._cum_volume > 0 else 0.0
+            self._current_vwap = vwap
+
+        self._current_std_dev = self._rolling_std_dev()
+        self._last_ingested_ts = bar.timestamp
+        return True
+
     def on_bars(
         self,
         bars: dict[str, Bar],
@@ -122,7 +156,6 @@ class VWAPTrendStrategy:
 
         et_time = bar.timestamp.astimezone(ET)
         session = bar.timestamp.date()
-        is_regular = (et_time.hour, et_time.minute) >= (9, 30)
 
         # Session rollover
         if self._session_date != session:
@@ -136,26 +169,14 @@ class VWAPTrendStrategy:
             self._last_entry_bar = -999
             self._recent_closes.clear()
             self._trailing_stop = 0.0
+            self._last_ingested_ts = None
+
+        # Ingest bar (idempotent — skips if check_exit already consumed this ts)
+        self._ingest_bar(bar, et_time)
 
         close = float(bar.close)
-
-        # Accumulate VWAP — regular session only
-        if is_regular:
-            tp = (float(bar.high) + float(bar.low) + close) / 3.0
-            vol = float(bar.volume) if bar.volume > 0 else 1.0
-            self._cum_volume += vol
-            self._cum_tp_vol += tp * vol
-            self._bar_count += 1
-            self._recent_closes.append(close)
-
-        vwap = self._cum_tp_vol / self._cum_volume if self._cum_volume > 0 else 0.0
-        self._current_vwap = vwap
-
-        if is_regular:
-            self._vwap_history.append(vwap)
-
-        std_dev = self._rolling_std_dev()
-        self._current_std_dev = std_dev
+        vwap = self._current_vwap
+        std_dev = self._current_std_dev
 
         sigma = (close - vwap) / std_dev if std_dev > 0 else 0.0
 
@@ -269,29 +290,16 @@ class VWAPTrendStrategy:
         et_time = bar.timestamp.astimezone(ET)
         close = float(bar.close)
 
-        # Update VWAP state (check_exit is called on bars where on_bars may not fire)
-        is_regular = (et_time.hour, et_time.minute) >= (9, 30)
+        # Ingest bar into VWAP state (idempotent — skips if on_bars already consumed this ts)
         session = bar.timestamp.date()
         if self._session_date != session:
             # Shouldn't happen mid-position, but be safe
             return "session_rollover"
 
-        if is_regular:
-            tp = (float(bar.high) + float(bar.low) + close) / 3.0
-            vol = float(bar.volume) if bar.volume > 0 else 1.0
-            self._cum_volume += vol
-            self._cum_tp_vol += tp * vol
-            self._bar_count += 1
-            self._recent_closes.append(close)
+        self._ingest_bar(bar, et_time)
 
-        vwap = self._cum_tp_vol / self._cum_volume if self._cum_volume > 0 else 0.0
-        self._current_vwap = vwap
-
-        if is_regular:
-            self._vwap_history.append(vwap)
-
-        std_dev = self._rolling_std_dev()
-        self._current_std_dev = std_dev
+        vwap = self._current_vwap
+        std_dev = self._current_std_dev
         sigma = (close - vwap) / std_dev if std_dev > 0 else 0.0
 
         # Time exit
@@ -314,6 +322,10 @@ class VWAPTrendStrategy:
                 if close <= self._trailing_stop:
                     return "trailing_stop"
             else:
+                # Unseeded (0.0 from __init__/session reset) would make min() stick at 0
+                # and instantly stop out — seed from the position's entry stop instead.
+                if self._trailing_stop <= 0.0:
+                    self._trailing_stop = float(pos.stop_loss)
                 new_stop = vwap + self.stop_sigma * std_dev
                 self._trailing_stop = min(self._trailing_stop, new_stop)
                 if close >= self._trailing_stop:

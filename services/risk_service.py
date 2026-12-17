@@ -16,6 +16,7 @@ from config import config
 from core.event_bus import EventBus, Topics
 from core.models import Signal
 from core.state import SharedState
+from services.portfolio_service import equity
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +55,11 @@ class RiskService:
             return "position already open"
 
         portfolio = self._state.portfolio
-        if portfolio.total_value > 0:
-            daily_loss_pct = -portfolio.daily_pnl / portfolio.total_value
+        # Use mark-to-market equity as the denominator (flat = cash, with position = cash ± mtm)
+        # At signal-check time we are always flat (checked above), so equity == cash.
+        total_equity = equity(portfolio, None, self._state.open_position)
+        if total_equity > 0:
+            daily_loss_pct = -portfolio.daily_pnl / total_equity
             if daily_loss_pct >= config.MAX_DAILY_LOSS_PCT:
                 logger.error(
                     "Daily loss limit hit (%.2f%%). Triggering kill switch.",

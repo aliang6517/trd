@@ -17,8 +17,8 @@ Stop:   gap extends by GAP_STOP_MULT x initial gap size.
 Time exit: GAP_EXIT_HOUR ET (default noon) — gap didn't fill, exit anyway.
 
 NOTE: Alpaca IEX feed includes pre-market bars from 8:00 ET. Session detection
-uses the ET date; prev_close is captured at the 9:29 bar (last pre-market bar)
-or updated continuously until the 9:30 signal fires.
+uses the ET date; prev_close is the last regular-session (≤16:00 ET) close from
+the prior trading day — pre-market/overnight bars do NOT update it.
 
 One trade per session.
 """
@@ -33,6 +33,8 @@ from config import config
 from core.models import Bar, OpenPosition, Signal
 
 ET = pytz.timezone("America/New_York")
+_REGULAR_CLOSE_HOUR = 16   # 16:00 ET = regular-session close
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,9 +44,9 @@ class GapFillStrategy:
 
     def __init__(self) -> None:
         self._session_date: Optional[date] = None
-        self._prev_close: Optional[Decimal] = None    # last close of PREVIOUS session
-        self._last_close: Optional[Decimal] = None    # most recent close seen (any session)
-        self._gap_evaluated: bool = False             # True once 9:30 check is done
+        self._prev_close: Optional[Decimal] = None          # last regular-session close of PREVIOUS session
+        self._last_regular_close: Optional[Decimal] = None  # most recent regular-session close (≤16:00 ET)
+        self._gap_evaluated: bool = False                   # True once 9:30 check is done
         self._trade_taken: bool = False
 
     def on_bars(
@@ -59,14 +61,18 @@ class GapFillStrategy:
         et_time = bar.timestamp.astimezone(ET)
         session = et_time.date()   # always use ET date
 
-        # Session rollover — promote last close to prev_close
+        # Session rollover — promote last regular-session close to prev_close
         if self._session_date != session:
-            self._prev_close = self._last_close   # yesterday's last price
+            self._prev_close = self._last_regular_close   # yesterday's regular-session close
             self._session_date = session
             self._trade_taken = False
             self._gap_evaluated = False
 
-        self._last_close = bar.close   # track most recent close every bar
+        # Only track closes from regular-session bars (09:30–16:00 ET) so we
+        # don't accidentally use a pre-market or post-market price as prev_close.
+        is_regular_session = (et_time.hour, et_time.minute) >= (9, 30) and et_time.hour < _REGULAR_CLOSE_HOUR
+        if is_regular_session:
+            self._last_regular_close = bar.close
 
         if open_position is not None or self._trade_taken:
             return None

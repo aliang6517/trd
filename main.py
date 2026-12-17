@@ -128,6 +128,18 @@ def tick(
     portfolio_svc: PortfolioService,
 ) -> None:
     if state.killed:
+        # Flatten any open position — a kill with an open position must not
+        # leave it unmonitored (stops would never be checked again).
+        if state.open_position is not None:
+            bars = data_svc.fetch(symbols=SYMBOLS)
+            bars_by_symbol = {b.symbol: b for b in bars} if bars else {}
+            pos = state.open_position
+            order = exec_svc.execute_exit(pos, bars_by_symbol, "kill_switch")
+            if order:
+                portfolio_svc.on_exit(order, pos, "kill_switch")
+            else:
+                logger.error("Kill switch: failed to flatten %s — will retry next tick", pos.symbol)
+            return
         logger.warning("Kill switch active — skipping tick.")
         return
 
@@ -137,6 +149,7 @@ def tick(
         return
 
     bars_by_symbol = {b.symbol: b for b in bars}
+    latest_spy_bar = bars_by_symbol.get("SPY")
 
     # 2. Exit check — if we have an open position, ask its strategy whether to close
     if state.open_position is not None:
@@ -166,8 +179,8 @@ def tick(
                 portfolio_svc.on_fill(order, result)
             break   # one position at a time
 
-    # 4. Persist portfolio snapshot
-    portfolio_svc.sync()
+    # 4. Persist portfolio snapshot and evaluate mark-to-market kill switch
+    portfolio_svc.sync(latest_bar=latest_spy_bar)
 
 
 def main() -> None:
@@ -186,7 +199,7 @@ def main() -> None:
 
     data_svc = DataService()
     exec_svc = ExecutionService()
-    portfolio_svc = PortfolioService(state, repo)
+    portfolio_svc = PortfolioService(state, repo, bus)
     risk_svc = RiskService(state, bus)
 
     # Strategies in priority order (first signal wins when flat)
@@ -232,6 +245,14 @@ def main() -> None:
         seconds=60,
         id="tick",
         max_instances=1,
+    )
+
+    # Daily P&L reset at session open (9:30 AM ET) — keeps loss limit truly daily
+    scheduler.add_job(
+        portfolio_svc.reset_daily,
+        "cron",
+        hour=9, minute=30,
+        id="daily_pnl_reset",
     )
 
     # Sentiment: compute market regime at 9:31 AM ET (after first bar)

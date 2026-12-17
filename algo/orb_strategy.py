@@ -62,7 +62,7 @@ class ORBStrategy:
         if bar is None:
             return None
 
-        session = bar.timestamp.date()
+        session = bar.timestamp.astimezone(ET).date()   # ET date — avoids UTC rollover at ~19:00 ET
         is_new_session = (self._session_date != session)
         prev_close = self._last_close if is_new_session else None
 

@@ -53,7 +53,7 @@ class MidDayReversalStrategy:
         if bar is None:
             return None
 
-        session = bar.timestamp.date()
+        session = bar.timestamp.astimezone(ET).date()   # ET date — avoids UTC rollover at ~19:00 ET
         if self._session_date != session:
             self._session_date = session
             self._session_open = bar.open
