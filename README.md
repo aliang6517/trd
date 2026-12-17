@@ -1,110 +1,88 @@
-# TRD — SPY Oversold Bounce Trading Bot
+# TRD: I built a trading bot, then built the tools to prove it didn't work
 
-Local python trading bot running a single algorithmic strategy (Oversold Bounce). Params can be freely adjusted in the environment file.
+A Python bot that traded SPY through Alpaca with 8 intraday strategies. It reported profits. After an audit, an honest backtester and six research tracks, none of the strategies beat holding the index. This repo is the record of how that was found out.
 
-## Quick Start
+**Status:** not trading (`DRY_RUN=true`). Next step: an SEC EDGAR data pipeline.
+
+## 1. The bot was broken
+
+An audit of the original code found bugs that made both risk controls and P&L meaningless:
+
+- **Equity ignored open positions.** Every loss-limit check and equity snapshot was wrong while a trade was open.
+- **Short trades never touched cash.** Realized P&L and the cash balance drifted apart.
+- **The "daily" loss limit never reset.** It was really a lifetime limit.
+- **Unrealized losses weren't counted.** An intraday drawdown couldn't trip the kill switch.
+- **One position slot was shared by all 8 strategies.** Whichever fired first blocked the other seven.
+- **Overnight positions were forgotten.** The bot restarted every day at 16:00 and lost track of positions still held at the broker.
+- **Fills were recorded at the bar's close** before the broker confirmed them.
+
+All of these were fixed, with tests.
+
+## 2. The backtests lied
+
+| Flaw | Fix |
+|---|---|
+| Signals filled at the same price that triggered them (look-ahead) | Fill at the next bar's open |
+| Stops filled at the close, ignoring gaps | Check stops against the bar's high and low; a gap fills at the open |
+| Only $0.01/share for costs | Half-spread, FINRA TAF, SEC fee and short-borrow cost |
+| Parameters tuned and judged on the same data | Pick on the first 70% of data, report on the last 30% |
+| IEX data, about 2–3% of market volume | Full-market SIP data |
+| Positions sized at 115% of equity in backtests but 20% live | One sizing function shared by backtest and live |
+
+## 3. The strategies didn't survive
+
+Each strategy was backtested over 3 years of SIP data, with costs, and judged on the years not used to choose it:
+
+| Strategy | Result |
+|---|---|
+| Momentum, midday reversal, VWAP reversion, ORB | Lost money after costs |
+| Gap fill, VWAP trend, PM momentum | Not significant (t ≤ 1.0); profits came from a few trades |
+| Oversold bounce (RSI-2) | t = 2.55 on SPY, but t = 0.57 across 10 ETFs once trades on the same days are accounted for. Mostly market drift |
+
+## 4. Research swarm: looking for any edge
+
+Six research tracks used the same protocol:
+- rules chosen only on data before a sealed date;
+- one run on the data after it;
+- t-stats that account for trades clustered on the same days;
+- comparison with the same trades at random dates;
+- realistic costs on every number.
+
+| Track | Variants tried | Result |
+|---|---|---|
+| Options on the signals (2,940 combinations) | 2,940 | Dead: time decay and spreads eat the edge; contracts unaffordable on a small account |
+| Volatility / VIX ETPs | 43 | Dead: the best rule earned 34%/yr before 2022 and -1.4%/yr after |
+| Sector and asset-class rotation, trend-timed leverage | 132 | Weak at best: Sharpe no better than SPY |
+| Calendar and event effects | 290 | Weak: an event basket had Sharpe 0.66 vs SPY's 0.38, but wasn't significant |
+| Intraday minute-bar patterns | 89 | Dead: the edge per trade was smaller than the cost |
+| Machine learning (LightGBM, walk-forward) | 64 | Dead: indistinguishable from the same model trained on shuffled labels |
+
+**What is real:** nearly all of the equity return happens overnight (t = 3–4.5 before 2022). That's a risk premium, not alpha, and holding only overnight doesn't beat buy-and-hold.
+
+**Conclusion:** public price data on liquid ETFs is efficient to within retail trading costs. Edges, if any, come from data other people don't process.
+
+## 5. Next: alternative data
+
+An ingestion pipeline for SEC EDGAR (insider trades from Form 4, changes in 10-K wording), built point-in-time so the research doesn't use data that wasn't available yet.
+
+## Layout
+
+```
+main.py, config.py        live bot (APScheduler loop, DRY_RUN aware)
+algo/                     oversold bounce strategy (kept as the reference implementation)
+services/, core/, db/     risk, sizing, execution, portfolio, state, SQLite
+backtest/                 honest intraday backtester (fills, costs, out-of-sample grid search)
+research/                 the research tracks; each folder has a REPORT.md
+tests/                    pytest suite
+```
+
+## Running
 
 ```bash
-cp .env.example .env      # fill in Alpaca API keys
+cp .env.example .env               # Alpaca keys; DRY_RUN=true
 pip install -r requirements.txt
-python main.py             # paper trading (DRY_RUN=true by default)
-python backtest.py         # intraday backtest (1-min bars, 60 days)
+pytest
+python -m backtest.main --days 365
+pip install -r research/requirements.txt
+python research/overnight.py SPY QQQ
 ```
-
-### Docker
-
-```bash
-docker compose up -d       # runs on EC2 or any Docker host
-docker compose logs -f     # tail logs
-```
-
-The bot persists its SQLite database via a volume mount at `./data/`.
-
----
-
-## Strategies
-
-### Oversold Bounce (swing, multi-day hold)
-
-| Strategy | Entry | Core Idea |
-|---|---|---|
-| **Oversold Bounce** | 15:50 ET | Buy when RSI(2) drops below threshold while price is above 200-day SMA |
-
----
-
-## Sentiment & Regime Detection
-
-At 9:31 AM ET, the `SentimentService` computes a composite score from:
-- SPY close vs 200-day and 20-day SMA
-- 5-day return direction
-- Opening gap magnitude
-- UVXY change (VIX proxy — real-time on Alpaca IEX feed)
-
-The score maps to a regime: **bullish**, **neutral**, **bearish**, or **crisis**.
-
-**How regime affects trading:**
-- **Position sizing**: bearish reduces to 75%, crisis to 50%
-- **Crisis mode**: longs are blocked entirely by the risk service
-
----
-
-## Risk Management
-
-- **Risk-based sizing**: qty = equity x `RISK_PER_TRADE_PCT` x regime x strength / |entry - stop|, capped by `MAX_POSITION_PCT`
-- **Regime multiplier**: position size scales down in bearish/crisis regimes
-- **Daily loss limit**: kill switch at `MAX_DAILY_LOSS_PCT` (default 2%)
-- **DRY_RUN mode**: default on — logs orders without submitting
-- **Fractional shares**: supported for longs; shorts use whole shares only
-- **Trend filter**: OSB only buys while price is above its 200-day SMA
-
----
-
-## Backtesting
-
-```bash
-python -m backtest.main --days 365          # OSB, 1-min bars
-python -m backtest.osb --help              # OSB parameter grid search
-```
-
----
-
-## Configuration
-
-All parameters are configurable via `.env` (see `.env.example`). Key settings:
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `DRY_RUN` | `true` | Simulate orders without submitting |
-| `PAPER_TRADING` | `true` | Use paper trading API endpoint |
-| `MAX_DAILY_LOSS_PCT` | `0.02` | Kill switch threshold |
-| `SENTIMENT_ENABLED` | `true` | Enable dynamic regime detection |
-| `OSB_RSI_ENTRY` | `25` | Oversold bounce RSI entry threshold |
-
----
-
-## Architecture
-
-```
-main.py                         # APScheduler + signal loop
-├── algo/                       # strategy implementations
-│   └── oversold_bounce_strategy
-├── services/
-│   ├── data_service            # Alpaca bar fetching
-│   ├── risk_service            # signal validation, sizing, regime multiplier
-│   ├── execution_service       # order submission (DRY_RUN aware)
-│   ├── portfolio_service       # cash/P&L tracking, round-trip trade logging
-│   └── sentiment_service       # daily regime detection from market data
-├── core/
-│   ├── models                  # Bar, Signal, Order, OpenPosition, Portfolio
-│   ├── event_bus               # pub/sub between services
-│   └── state                   # shared state (regime, positions, P&L)
-├── db/
-│   └── repository              # SQLite trade history with metadata
-├── backtest/                   # OSB replay (main.py) and grid search (osb.py)
-├── Dockerfile
-└── docker-compose.yml
-```
-
-**Signal flow**: Strategy `on_bars()` -> Signal -> RiskService (validates, sizes,
-applies regime multiplier) -> ExecutionService submits order -> PortfolioService
-records fill with round-trip tracking and signal metadata.
