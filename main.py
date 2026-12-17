@@ -206,9 +206,9 @@ def main() -> None:
     strategies = [
         GapFillStrategy(),          # 9:30 ET — fade opening gaps
         ORBStrategy(),              # 9:45 ET — opening range breakout
-        MomentumStrategy(),         # 10:00 ET — 30-min momentum continuation
-        MidDayReversalStrategy(),   # 12:00–14:00 ET — fade midday extremes
-        VWAPReversionStrategy(),    # 10:00–14:30 ET — VWAP mean reversion
+        # MomentumStrategy(),       # disabled: -2.3%/yr net (SIP backtest, 2026-12) — 10:00 ET — 30-min momentum continuation
+        # MidDayReversalStrategy(), # disabled: -0.6%/yr, fails out-of-sample (2026-12) — 12:00–14:00 ET — fade midday extremes
+        # VWAPReversionStrategy(),  # disabled: 408 trades, PF 1.01 — churns and hogs the slot (2026-12) — 10:00–14:30 ET — VWAP mean reversion
         VWAPTrendStrategy(),        # 10:30–14:30 ET — VWAP trend following
         PMmomentumStrategy(),       # 15:00 ET — afternoon momentum
         OversoldBounceStrategy(),   # 15:50 ET — swing: buy RSI(2) oversold in uptrend
