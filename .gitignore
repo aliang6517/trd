@@ -22,3 +22,6 @@ data/trading.db
 
 # Claude
 .claude/
+
+# Research cache
+research/data/
